@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Bug, CheckCircle2, Copy, Download, ExternalLink, Film, Gauge, Gift, GitBranch, Heart, Puzzle, Settings as Cog, SlidersHorizontal, FileType2, XCircle } from "lucide-react";
 import { Logo } from "../components/Logo";
 import { api, BrowserStatus, joinPath, Settings, ToolStatus } from "../api";
@@ -16,43 +16,72 @@ const SECTIONS = [
 ] as const;
 type Section = (typeof SECTIONS)[number]["key"];
 
-/** Settings, grouped into plain-language sections. Changes apply on Save. */
+/** Settings, grouped into plain-language sections. Every change is saved as
+ *  soon as it's made. They used to wait for a Save button, and closing the
+ *  window any other way (✕, Esc, Cancel) quietly threw them away, so a switch
+ *  looked like it did nothing. */
 export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; initialTab?: string }) {
   const toast = useToast();
   const [s, setS] = useState<Settings | null>(null);
   const [tools, setTools] = useState<ToolStatus | null>(null);
   const [browsers, setBrowsers] = useState<BrowserStatus[] | null>(null);
   const [tab, setTab] = useState<Section>((SECTIONS.find((x) => x.key === initialTab)?.key ?? "general") as Section);
+  /** The settings as last stored, to skip saving what didn't change. */
+  const stored = useRef<string | null>(null);
+  const pending = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    api.settings().then(setS);
+    api.settings().then((v) => {
+      stored.current = JSON.stringify(v);
+      setS(v);
+    });
     api.tools().then(setTools);
     api.browsers().then(setBrowsers);
   }, []);
+
+  const persist = useCallback(
+    async (v: Settings) => {
+      const json = JSON.stringify(v);
+      if (json === stored.current) return;
+      try {
+        await api.saveSettings(v);
+        stored.current = json;
+      } catch (e) {
+        toast(String(e), "error");
+      }
+    },
+    [toast],
+  );
+
+  // Switches and lists save at once; typing (a folder, a speed) once it pauses.
+  useEffect(() => {
+    if (!s) return;
+    window.clearTimeout(pending.current);
+    pending.current = window.setTimeout(() => void persist(s), 300);
+    return () => window.clearTimeout(pending.current);
+  }, [s, persist]);
+
+  /** Closing (Done, ✕ or Esc) first saves whatever is still waiting. */
+  const close = async () => {
+    window.clearTimeout(pending.current);
+    if (s) await persist(s);
+    onClose();
+  };
+
   if (!s) return null;
   const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setS({ ...s, [k]: v });
-
-  const save = async () => {
-    try {
-      await api.saveSettings(s);
-      toast("Settings saved", "ok");
-      onClose();
-    } catch (e) {
-      toast(String(e), "error");
-    }
-  };
 
   return (
     <Modal
       title="Settings"
       icon={Cog}
       width={820}
-      onClose={onClose}
+      onClose={close}
       bodyClass="!p-0"
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" onClick={save}>Save</Button>
+          <span className="mr-auto self-center text-[12px] text-faint">Changes are saved as you make them.</span>
+          <Button variant="primary" onClick={close}>Done</Button>
         </>
       }
     >
