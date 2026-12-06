@@ -199,12 +199,17 @@ impl Manager {
         let mut rx = handle.progress.clone();
         let id = rec.id;
         let mut name = rec.file_name.clone();
+        let mut resumable = rec.resumable;
         let mut last_db = Instant::now() - Duration::from_secs(10);
         let forward = async {
             while rx.changed().await.is_ok() {
                 let p = rx.borrow_and_update().clone();
-                if let Some(n) = p.file_name.as_ref().filter(|n| **n != name) {
-                    name = n.clone();
+                // Also when the server turns out to take ranges: the record said
+                // "single connection" for downloads that used eight.
+                let renamed = p.file_name.as_ref().filter(|n| **n != name).cloned();
+                if renamed.is_some() || (p.downloaded > 0 && p.resumable != resumable) {
+                    name = renamed.unwrap_or(name);
+                    resumable = p.resumable;
                     let _ = self.db().set_file(id, &name, Some(p.resumable));
                     self.emit_record(id);
                 }
@@ -481,6 +486,10 @@ impl Manager {
                         if n.starts_with(&stem) && (n.ends_with(".part") || n.ends_with(".ytdl")) {
                             doomed.push(e.path());
                         }
+                        // The pieces of a stream Swoop fetched itself (see hls.rs).
+                        if n == format!("{stem}.hls.part") && e.path().is_dir() {
+                            let _ = std::fs::remove_dir_all(e.path());
+                        }
                     }
                 }
                 if let Some(c) = &rec.cookies_file {
@@ -567,7 +576,15 @@ impl Manager {
     pub async fn video_info(&self, cap: &VideoCapture, cookies_file: Option<&str>) -> video::InfoResult {
         let manifests: Vec<String> = cap.streams.iter().filter(|s| s.kind == "hls" || s.kind == "dash").map(|s| s.url.clone()).collect();
         let headers = cap.headers();
-        self.video_cache.get_or_fetch(&cap.page_url, || video::extract(&cap.page_url, &manifests, &headers, cookies_file)).await
+        let mut found = self.video_cache.get_or_fetch(&cap.page_url, || video::extract(&cap.page_url, &manifests, &headers, cookies_file)).await;
+        // Read from the stream, yt-dlp only knows its file name ("master"):
+        // the browser tab's title names the video.
+        if let (Ok((info, source)), Some(title)) = (&mut found, cap.title.as_deref().map(str::trim).filter(|t| !t.is_empty())) {
+            if *source != cap.page_url {
+                info.title = title.to_string();
+            }
+        }
+        found
     }
 
     /// Looks a video up in the background as soon as its "Download this video"

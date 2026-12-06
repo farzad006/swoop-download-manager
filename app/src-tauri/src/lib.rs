@@ -4,6 +4,7 @@ mod capture;
 mod categories;
 mod commands;
 mod db;
+mod hls;
 mod ipc;
 mod manager;
 mod model;

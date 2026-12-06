@@ -29,7 +29,7 @@ fn ytdlp() -> Result<PathBuf, String> {
     find_binary("yt-dlp").ok_or_else(|| "yt-dlp was not found. Put yt-dlp.exe next to Swoop or on PATH.".into())
 }
 
-fn command(exe: &Path) -> Command {
+pub(crate) fn command(exe: &Path) -> Command {
     let mut c = Command::new(exe);
     c.creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).kill_on_drop(true);
     // Python writes to pipes in the Windows code page by default; titles with
@@ -414,7 +414,42 @@ impl InfoCache {
 /// spotted. The page and the first stream are looked up at the same time (a
 /// page yt-dlp can't read, or one that keeps dropping, then costs no extra
 /// wait); a readable page wins. Stops early on DRM (nothing else will work).
+/// Sites whose pages yt-dlp couldn't read while the stream they played was
+/// fine (embed hosts like vabiou.com, 2026-12): their next videos are looked
+/// up from the stream first, without waiting ~8 s for the page to fail.
+static STREAM_FIRST: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned))
+}
+
+/// A sniffed stream's info: an `.m3u8`'s quality list is read directly (a
+/// second or two); anything else, or a stream that can't be read that way,
+/// goes to yt-dlp.
+async fn stream_info(url: &str, headers: &[(String, String)], cookies_file: Option<&str>) -> Result<VideoInfo, String> {
+    if crate::hls::is_hls(url) {
+        if let Ok(i) = crate::hls::info(url, headers).await {
+            return Ok(i);
+        }
+    }
+    info(url, headers, cookies_file).await
+}
+
 pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, String)], cookies_file: Option<&str>) -> InfoResult {
+    let page_host = host_of(page_url);
+    if page_host.as_ref().is_some_and(|h| STREAM_FIRST.lock().unwrap().contains(h)) {
+        for url in manifests.iter().take(3).filter(|u| crate::hls::is_hls(u)) {
+            if let Ok(i) = crate::hls::info(url, headers).await {
+                return Ok((i, url.clone()));
+            }
+        }
+    }
+    let remember = || {
+        if let Some(h) = &page_host {
+            STREAM_FIRST.lock().unwrap().insert(h.clone());
+        }
+    };
     let mut streams = manifests.iter().take(3);
     // yt-dlp rewrites its cookie file when it ends: the second run gets a copy.
     let cookie_copy = cookies_file.map(|c| format!("{c}.stream"));
@@ -426,7 +461,7 @@ pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, S
     let first = streams.next().map(|m| {
         let (url, h) = (m.clone(), headers.to_vec());
         let cookies = cookie_copy.clone().filter(|copy| cookies_file.is_some_and(|c| std::fs::copy(c, copy).is_ok()));
-        let task = tauri::async_runtime::spawn(async move { info(&url, &h, cookies.as_deref()).await });
+        let task = tauri::async_runtime::spawn(async move { stream_info(&url, &h, cookies.as_deref()).await });
         (m.clone(), task)
     });
     let mut error = match info(page_url, headers, cookies_file).await {
@@ -448,7 +483,10 @@ pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, S
         let found = task.await;
         forget_copy();
         match found {
-            Ok(Ok(i)) => return Ok((i, url)),
+            Ok(Ok(i)) => {
+                remember();
+                return Ok((i, url));
+            }
             Ok(Err(e)) => error = keep_error(Some(error), e),
             Err(_) => {}
         }
@@ -457,8 +495,11 @@ pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, S
         if error.contains("DRM") {
             break;
         }
-        match info(url, headers, cookies_file).await {
-            Ok(i) => return Ok((i, url.clone())),
+        match stream_info(url, headers, cookies_file).await {
+            Ok(i) => {
+                remember();
+                return Ok((i, url.clone()));
+            }
             Err(e) => error = keep_error(Some(error), e),
         }
     }
@@ -625,6 +666,13 @@ pub async fn download(
     cancel: CancellationToken,
     mut on_progress: impl FnMut(VideoProgress),
 ) -> Result<Option<PathBuf>, String> {
+    // A stream (.m3u8) Swoop can fetch itself skips yt-dlp's slow start.
+    if crate::hls::takes(&job) {
+        match crate::hls::download(&job, &cancel, &mut on_progress).await {
+            Ok(r) => return Ok(r),
+            Err(e) => log::info!("fetching the stream directly failed ({e}); using yt-dlp"),
+        }
+    }
     // A dropped connection is retried (over IPv4); yt-dlp resumes its partial files.
     let mut retry = NetworkRetry::new(job.url);
     let (mut signed_in, mut repaired) = (true, false);
