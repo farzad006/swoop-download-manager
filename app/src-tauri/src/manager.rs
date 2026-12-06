@@ -154,10 +154,10 @@ impl Manager {
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
             let result = match rec.kind {
-                Kind::Http => match me.run_http(&rec, cancel.clone()).await {
+                Kind::Http => match me.run_http_refused(&rec, cancel.clone()).await {
                     Err(e) if link_died(&e.to_string()) => {
                         if let Some(fresh) = me.relink_from_page(&rec).await {
-                            me.run_http(&fresh, cancel).await
+                            me.run_http_refused(&fresh, cancel).await
                         } else if !e.to_string().contains("404") {
                             match me.refresh_from_page(&rec).await {
                                 Some(video) => me.run_video(&video, cancel).await,
@@ -235,6 +235,26 @@ impl Manager {
             }
             Ok(_) => Ok(Finish::Paused { downloaded: p.downloaded, total: p.total }),
             Err(e) => Err(anyhow!(e.to_string())),
+        }
+    }
+
+    /// `run_http`, once more without the Referer when the server refuses the
+    /// link (403). Cloudflare in front of some video sites (desisex2.com,
+    /// 2026-12) refuses its own video links when a request carries the page as
+    /// Referer but doesn't look exactly like a browser; the same link without
+    /// a Referer works. A download that only works that way keeps it.
+    async fn run_http_refused(&self, rec: &DownloadRecord, cancel: CancellationToken) -> Result<Finish> {
+        match self.run_http(rec, cancel.clone()).await {
+            Err(e) if refused(&e.to_string()) => {
+                let Some(headers) = without_referer(&rec.headers) else { return Err(e) };
+                let bare = DownloadRecord { headers, ..rec.clone() };
+                let result = self.run_http(&bare, cancel).await;
+                if result.is_ok() {
+                    let _ = self.db().set_url(rec.id, &rec.url, Some(&bare.headers));
+                }
+                result.map_err(|_| e)
+            }
+            r => r,
         }
     }
 
@@ -656,6 +676,17 @@ fn link_died(err: &str) -> bool {
     err.starts_with("link expired") || err == "server returned HTTP 404"
 }
 
+/// The engine's error for a link the server refused outright (403).
+fn refused(err: &str) -> bool {
+    err.contains("(HTTP 403)")
+}
+
+/// The headers minus the Referer; `None` if there was none to drop.
+pub fn without_referer(headers: &[(String, String)]) -> Option<Vec<(String, String)>> {
+    let kept: Vec<_> = headers.iter().filter(|(k, _)| !k.trim().eq_ignore_ascii_case("referer")).cloned().collect();
+    (kept.len() < headers.len()).then_some(kept)
+}
+
 /// The file name a direct download should save under: its own, unless an
 /// older unfinished download, or one running right now, already saves to that
 /// name in the same folder. Two transfers writing the same temporary file wreck
@@ -779,6 +810,19 @@ mod tests {
             description: String::new(),
             resumable: true,
         }
+    }
+
+    #[test]
+    fn a_refused_link_is_tried_again_without_the_referer() {
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let headers = vec![pair("Referer", "https://site.example/video/1/"), pair("User-Agent", "UA"), pair("Cookie", "a=b")];
+        assert_eq!(without_referer(&headers), Some(vec![pair("User-Agent", "UA"), pair("Cookie", "a=b")]));
+        assert_eq!(without_referer(&[pair(" referer ", "x")]), Some(vec![]), "any spelling");
+        assert_eq!(without_referer(&headers[1..]), None, "nothing to drop: no second try");
+        // Only a refusal earns the second try; a dead link goes to the page instead.
+        assert!(refused(&swoop_engine::Error::LinkExpired(403).to_string()));
+        assert!(!refused(&swoop_engine::Error::LinkExpired(410).to_string()));
+        assert!(link_died(&swoop_engine::Error::LinkExpired(403).to_string()), "a refusal not cured by that still re-reads the page");
     }
 
     #[test]

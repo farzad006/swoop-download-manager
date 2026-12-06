@@ -111,7 +111,7 @@ pub struct ProbeResult {
 
 #[tauri::command]
 pub async fn probe_url(mgr: Mgr<'_>, url: String, headers: Vec<(String, String)>) -> Res<ProbeResult> {
-    let p = capture::probe(&mgr, &url, &headers).await?;
+    let p = capture::probe_refused(&mgr, &url, &headers).await?;
     let (category, dir) = mgr.placement_for(&p.file_name);
     Ok(ProbeResult {
         file_name: p.file_name,

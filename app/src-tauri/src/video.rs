@@ -500,10 +500,12 @@ pub fn videos_in_page(html: &str, page: &str) -> Vec<String> {
     for ext in [".mp4", ".webm", ".m4v", ".mov", ".mkv"] {
         for (at, _) in lower.match_indices(ext) {
             let after = at + ext.len();
-            match text[after..].chars().next() {
+            // KVS sites end the name with a slash: "…/4434/4434.mp4/?v-acctoken=…".
+            let rest = &text[after..];
+            match rest.strip_prefix('/').unwrap_or(rest).chars().next() {
                 None => {}
                 Some(c) if stop(c) || c == '?' || c == '#' => {}
-                Some(_) => continue, // ".mp4a", ".mp4/…": not the end of a file name
+                Some(_) => continue, // ".mp4a", ".mp4/more/path": not the end of a file name
             }
             let start = text[..at].char_indices().rev().find(|&(_, c)| stop(c)).map_or(0, |(i, c)| i + c.len_utf8());
             let end = text[after..].char_indices().find(|&(_, c)| stop(c)).map_or(text.len(), |(i, _)| after + i);
@@ -521,11 +523,17 @@ pub fn videos_in_page(html: &str, page: &str) -> Vec<String> {
     found
 }
 
+/// The file name at the end of an address ("…/720.mp4?t=1" and KVS's
+/// "…/4434.mp4/?t=1" alike).
+fn file_part(url: &str) -> Option<&str> {
+    url.split(['?', '#']).next()?.trim_end_matches('/').rsplit('/').next()
+}
+
 /// A dead link's replacement among the files a page links to now: the one
 /// with the same file name under a different address ("…/6af1/720.mp4" →
 /// "…/6b02/720.mp4"). `None` if there's none, or several to choose from.
 pub fn same_file_elsewhere(old: &str, found: &[String]) -> Option<String> {
-    let name = |u: &str| u.split(['?', '#']).next().and_then(|p| p.rsplit('/').next()).map(str::to_ascii_lowercase);
+    let name = |u: &str| file_part(u).map(str::to_ascii_lowercase);
     let wanted = name(old).filter(|n| !n.is_empty())?;
     let mut fresh = found.iter().filter(|u| u.as_str() != old && name(u).as_deref() == Some(wanted.as_str()));
     let first = fresh.next()?;
@@ -536,7 +544,7 @@ pub fn same_file_elsewhere(old: &str, found: &[String]) -> Option<String> {
 /// "clip-720p.mp4", or just "1080.mp4"), to download the same quality from
 /// its page and to list the best file first.
 pub fn height_hint(url: &str) -> Option<u32> {
-    let name = url.split(['?', '#']).next()?.rsplit('/').next()?;
+    let name = file_part(url)?;
     let b = name.as_bytes();
     let tagged = (0..b.len()).filter(|&i| b[i] == b'p' || b[i] == b'P').find_map(|i| {
         let start = (0..i).rev().take_while(|&j| b[j].is_ascii_digit()).last()?;
@@ -1281,6 +1289,19 @@ ERROR: [PornHub] 64d4a599b042b: No video formats found!; please report this issu
         );
         assert!(videos_in_page("<p>nothing here</p>", "https://site.example/").is_empty());
         assert!(videos_in_page(SCRIPTED_PLAYER, "not a url").is_empty());
+    }
+
+    /// How KVS sites (desisex2.com, 2026-12) give their player the file: a
+    /// signed link whose file name ends in a slash.
+    const KVS_PLAYER: &str = r#"var flashvars = { video_id: '4434', video_url: 'https://www.kvs.example/get_file/3/0f1e2d/4000/4434/4434.mp4/?v-acctoken=AbC&rnd=1765000000', preview_url: 'https://www.kvs.example/contents/videos_screenshots/4000/4434/preview.jpg', postfix: '.mp4/more/path' };"#;
+
+    #[test]
+    fn a_signed_link_ending_in_a_slash_is_found_and_matched() {
+        let found = videos_in_page(KVS_PLAYER, "https://www.kvs.example/video/4434/title/");
+        assert_eq!(found, vec!["https://www.kvs.example/get_file/3/0f1e2d/4000/4434/4434.mp4/?v-acctoken=AbC&rnd=1765000000"], "a path going on after '.mp4/' is not a file");
+        let expired = "https://www.kvs.example/get_file/3/9a8b7c/4000/4434/4434.mp4/?v-acctoken=Old&rnd=1764000000";
+        assert_eq!(same_file_elsewhere(expired, &found).as_deref(), Some(found[0].as_str()));
+        assert_eq!(height_hint("https://www.kvs.example/get_file/3/x/4000/4434/4434_720p.mp4/?t=1"), Some(720), "the name before the slash counts");
     }
 
     #[test]

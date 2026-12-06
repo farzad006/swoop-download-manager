@@ -185,7 +185,7 @@ pub async fn capture(mgr: &Arc<Manager>, p: Pending) {
 /// Adds and starts a captured download without asking.
 async fn quick_add(mgr: &Arc<Manager>, d: &DownloadCapture) -> anyhow::Result<()> {
     let headers = d.headers();
-    let probed = tokio::time::timeout(Duration::from_secs(15), probe(mgr, &d.url, &headers)).await.ok().and_then(Result::ok);
+    let probed = tokio::time::timeout(Duration::from_secs(15), probe_refused(mgr, &d.url, &headers)).await.ok().and_then(Result::ok);
     let file_name = d
         .file_name
         .clone()
@@ -230,14 +230,37 @@ pub async fn page_videos(mgr: &Manager, page_url: &str, headers: &[(String, Stri
     let s = mgr.settings();
     let opts = swoop_engine::Options { proxy: s.proxy.filter(|p| !p.trim().is_empty()), ..Default::default() };
     let Ok(client) = swoop_engine::build_client(&opts) else { return vec![] };
-    let headers = swoop_engine::header_map(headers);
+    let mut headers = headers.to_vec();
     for _ in 0..3 {
-        let fetch = async { client.get(page_url).headers(headers.clone()).send().await.ok()?.text().await.ok() };
-        if let Ok(Some(html)) = tokio::time::timeout(Duration::from_secs(8), fetch).await {
-            return crate::video::videos_in_page(&html, page_url);
+        let map = swoop_engine::header_map(&headers);
+        let fetch = async {
+            let resp = client.get(page_url).headers(map).send().await.ok()?;
+            Some((resp.status().as_u16(), resp.text().await.ok()?))
+        };
+        match tokio::time::timeout(Duration::from_secs(8), fetch).await {
+            // Refused with a Referer: ask again without (see `Manager::run_http_refused`).
+            Ok(Some((403, _))) if crate::manager::without_referer(&headers).is_some() => {
+                headers = crate::manager::without_referer(&headers).unwrap_or_default();
+            }
+            Ok(Some((_, html))) => return crate::video::videos_in_page(&html, page_url),
+            _ => {}
         }
     }
     vec![]
+}
+
+/// `probe`, once more without the Referer when the answer is a refusal or a
+/// web page instead of the file (see `Manager::run_http_refused`).
+pub async fn probe_refused(mgr: &Manager, url: &str, headers: &[(String, String)]) -> Result<swoop_engine::Probe, String> {
+    let first = probe(mgr, url, headers).await;
+    let bad = match &first {
+        Ok(p) => p.content_type.as_deref().is_some_and(|t| t.starts_with("text/")),
+        Err(e) => e.contains("(HTTP 403)"),
+    };
+    match crate::manager::without_referer(headers) {
+        Some(bare) if bad => probe(mgr, url, &bare).await.or(first),
+        _ => first,
+    }
 }
 
 /// When yt-dlp can't read a video page, look for the video files written into
@@ -249,7 +272,7 @@ pub async fn videos_on_page(mgr: &Manager, cap: &VideoCapture) -> Vec<MediaStrea
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut out = Vec::new();
     for url in found.into_iter().take(6) {
-        let probed = tokio::time::timeout_at(deadline, probe(mgr, &url, &headers)).await;
+        let probed = tokio::time::timeout_at(deadline, probe_refused(mgr, &url, &headers)).await;
         let (size, mime) = match probed {
             Ok(Ok(p)) if p.content_type.as_deref().is_some_and(|t| t.starts_with("text/")) => continue,
             Ok(Ok(p)) => (p.size, p.content_type),
