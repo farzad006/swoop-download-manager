@@ -500,12 +500,14 @@ pub fn videos_in_page(html: &str, page: &str) -> Vec<String> {
     for ext in [".mp4", ".webm", ".m4v", ".mov", ".mkv"] {
         for (at, _) in lower.match_indices(ext) {
             let after = at + ext.len();
-            // KVS sites end the name with a slash: "…/4434/4434.mp4/?v-acctoken=…".
+            // KVS sites end the name with a slash before the signature:
+            // "…/4434/4434.mp4/?v-acctoken=…". A slash without one ("/videos/clip.mp4/") is a page.
             let rest = &text[after..];
-            match rest.strip_prefix('/').unwrap_or(rest).chars().next() {
+            match rest.chars().next() {
                 None => {}
                 Some(c) if stop(c) || c == '?' || c == '#' => {}
-                Some(_) => continue, // ".mp4a", ".mp4/more/path": not the end of a file name
+                Some('/') if rest[1..].starts_with('?') => {}
+                Some(_) => continue, // ".mp4a", ".mp4/…": not the end of a file name
             }
             let start = text[..at].char_indices().rev().find(|&(_, c)| stop(c)).map_or(0, |(i, c)| i + c.len_utf8());
             let end = text[after..].char_indices().find(|&(_, c)| stop(c)).map_or(text.len(), |(i, _)| after + i);
