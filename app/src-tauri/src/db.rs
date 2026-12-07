@@ -62,8 +62,13 @@ impl Db {
             INSERT OR IGNORE INTO queues (id, name, max_concurrent) VALUES (1, 'Main download queue', 2);
             "#,
         )?;
-        // Anything mid-flight when the app last stopped is now stopped.
-        conn.execute("UPDATE downloads SET status = 'paused' WHERE status IN ('downloading', 'probing')", [])?;
+        // Anything mid-flight when the app last stopped is now stopped, and so
+        // is anything that was waiting for its turn to start (queued outside a
+        // queue, see `Manager::wait_for_place`).
+        conn.execute(
+            "UPDATE downloads SET status = 'paused' WHERE status IN ('downloading', 'probing') OR (status = 'queued' AND queue_id IS NULL)",
+            [],
+        )?;
         Ok(Self { conn })
     }
 
@@ -324,6 +329,21 @@ mod tests {
         };
         let db = Db::open(&path).unwrap();
         assert_eq!(db.get(id).unwrap().unwrap().status, Status::Paused);
+    }
+
+    #[test]
+    fn a_download_waiting_its_turn_is_paused_on_reopen_but_a_queue_keeps_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let (waiting, in_queue) = {
+            let db = Db::open(&path).unwrap();
+            let waiting = db.insert(&new_dl("a.zip", None), Status::Queued).unwrap();
+            let in_queue = db.insert(&new_dl("b.zip", Some(MAIN_QUEUE)), Status::Queued).unwrap();
+            (waiting, in_queue)
+        };
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.get(waiting).unwrap().unwrap().status, Status::Paused);
+        assert_eq!(db.get(in_queue).unwrap().unwrap().status, Status::Queued);
     }
 
     #[test]

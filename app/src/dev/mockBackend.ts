@@ -57,6 +57,8 @@ const settings: Settings = {
   connectedBrowsers: {},
   videoPrefetch: true,
   videoClickAction: "ask",
+  maxDownloads: 4,
+  scanDownloads: false,
   // Preview the welcome tour with ?onboarding=1
   onboarded: !location.search.includes("onboarding"),
 } as Settings;

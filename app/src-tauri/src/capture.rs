@@ -283,6 +283,61 @@ pub async fn videos_on_page(mgr: &Manager, cap: &VideoCapture) -> Vec<MediaStrea
     out
 }
 
+/// The most addresses one batch may make.
+pub const BATCH_LIMIT: usize = 10_000;
+
+/// IDM's "batch download": an address with a range in square brackets
+/// stands for one address per number (or letter) in it.
+/// `…/img[001-120].jpg` → `img001.jpg` … `img120.jpg` (zero-padded like the
+/// first number), `…/part[a-d].zip` → `parta.zip` … `partd.zip`. Several
+/// ranges multiply. `None` when there's no range, or it's too big.
+pub fn expand_batch(url: &str) -> Option<Vec<String>> {
+    let (open, close, values) = first_range(url)?;
+    let (head, tail) = (&url[..open], &url[close + 1..]);
+    let tails = match expand_batch(tail) {
+        Some(t) => t,
+        None if first_range(tail).is_none() => vec![tail.to_string()],
+        None => return None, // a later range is too big
+    };
+    if values.len().checked_mul(tails.len())? > BATCH_LIMIT {
+        return None;
+    }
+    Some(values.iter().flat_map(|v| tails.iter().map(move |t| format!("{head}{v}{t}"))).collect())
+}
+
+/// The first `[from-to]` in `s`: where it opens and closes, and its values.
+fn first_range(s: &str) -> Option<(usize, usize, Vec<String>)> {
+    let mut from = 0;
+    while let Some(o) = s[from..].find('[').map(|i| i + from) {
+        let Some(c) = s[o..].find(']').map(|i| i + o) else { return None };
+        if let Some(values) = range_values(&s[o + 1..c]) {
+            return Some((o, c, values));
+        }
+        from = o + 1;
+    }
+    None
+}
+
+fn range_values(inner: &str) -> Option<Vec<String>> {
+    let (a, b) = inner.split_once('-')?;
+    let (a, b) = (a.trim(), b.trim());
+    if !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()) {
+        let (lo, hi): (u64, u64) = (a.parse().ok()?, b.parse().ok()?);
+        if hi < lo || hi - lo >= BATCH_LIMIT as u64 {
+            return None;
+        }
+        let width = if a.len() > 1 && a.starts_with('0') { a.len() } else { 0 };
+        return Some((lo..=hi).map(|n| format!("{n:0width$}")).collect());
+    }
+    let (ca, cb) = (a.chars().collect::<Vec<_>>(), b.chars().collect::<Vec<_>>());
+    match (ca.as_slice(), cb.as_slice()) {
+        ([x], [y]) if x.is_ascii_alphabetic() && y.is_ascii_alphabetic() && x.is_ascii_lowercase() == y.is_ascii_lowercase() && x <= y => {
+            Some((*x..=*y).map(String::from).collect())
+        }
+        _ => None,
+    }
+}
+
 /// True for http(s) URLs whose path ends in one of the capture extensions
 /// (wildcards like `R0*` allowed), used by the clipboard monitor.
 pub fn looks_downloadable(text: &str, extensions: &[String]) -> bool {
@@ -321,6 +376,21 @@ pub fn cookie_header_for(url: &str, cookies: &[BrowserCookie]) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_address_becomes_one_per_number() {
+        let urls = expand_batch("https://cdn.example/photos/img[008-011].jpg?s=1").unwrap();
+        assert_eq!(urls, ["https://cdn.example/photos/img008.jpg?s=1", "https://cdn.example/photos/img009.jpg?s=1", "https://cdn.example/photos/img010.jpg?s=1", "https://cdn.example/photos/img011.jpg?s=1"]);
+        assert_eq!(expand_batch("https://x.example/[9-10].mp3").unwrap(), ["https://x.example/9.mp3", "https://x.example/10.mp3"], "no padding unless the first number has it");
+        assert_eq!(expand_batch("https://x.example/part[a-c].zip").unwrap(), ["https://x.example/parta.zip", "https://x.example/partb.zip", "https://x.example/partc.zip"]);
+        assert_eq!(expand_batch("https://x.example/s[1-2]/e[1-2].mp4").unwrap(), ["https://x.example/s1/e1.mp4", "https://x.example/s1/e2.mp4", "https://x.example/s2/e1.mp4", "https://x.example/s2/e2.mp4"], "ranges multiply");
+        assert_eq!(expand_batch("https://x.example/[tag]/v[1-2].mp4").unwrap(), ["https://x.example/[tag]/v1.mp4", "https://x.example/[tag]/v2.mp4"], "brackets that aren't a range stay");
+        assert_eq!(expand_batch("https://x.example/file.zip"), None, "no range");
+        assert_eq!(expand_batch("https://x.example/[5-1].zip"), None, "backwards");
+        assert_eq!(expand_batch(&format!("https://x.example/[1-{}].zip", BATCH_LIMIT + 1)), None, "too many");
+        assert_eq!(expand_batch("https://x.example/[1-200]/[1-200].zip"), None, "too many together");
+        assert_eq!(expand_batch("https://x.example/[a-Z].zip"), None, "mixed case letters");
+    }
 
     fn exts() -> Vec<String> {
         crate::model::Settings::default().capture_extensions

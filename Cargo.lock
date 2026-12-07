@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "swoop"
-version = "1.0.22"
+version = "1.0.23"
 dependencies = [
  "anyhow",
  "chrono",

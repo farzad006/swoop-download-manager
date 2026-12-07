@@ -126,6 +126,10 @@ pub struct Settings {
     pub video_click_action: String,
     /// Browser id → unix time the extension last said hello from it.
     pub connected_browsers: std::collections::BTreeMap<String, i64>,
+    /// Downloads running at the same time; the rest wait their turn. 0 = no limit.
+    pub max_downloads: usize,
+    /// Scan finished programs, archives and documents with Windows Defender.
+    pub scan_downloads: bool,
 }
 
 pub const DEFAULT_CAPTURE_EXTENSIONS: &str = "3GP 7Z AAC ACE AIF APK ARJ ASF AVI BIN BZ2 EXE GZ GZIP IMG ISO LZH M4A M4V MKV MOV MP3 MP4 MPA MPE MPEG MPG MSI MSU OGG OGV PDF PLJ PPS PPT QT R0* R1* RA RAR RM RMVB SEA SIT SITX TAR TIF TIFF WAV WEBM WMA WMV Z ZIP DMG DEB RPM XZ ZST FLAC OPUS EPUB TORRENT";
@@ -154,6 +158,8 @@ impl Default for Settings {
             onboarded: false,
             video_prefetch: true,
             video_click_action: "ask".into(),
+            max_downloads: 4,
+            scan_downloads: false,
         }
     }
 }

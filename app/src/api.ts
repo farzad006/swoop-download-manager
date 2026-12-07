@@ -81,6 +81,10 @@ export interface Settings {
   videoPrefetch: boolean;
   /** "ask", or a remembered quality ("best", "h1080", "h720", "audio", ...). */
   videoClickAction: string;
+  /** Downloads running at once; the rest wait. 0 = no limit. */
+  maxDownloads: number;
+  /** Scan finished programs, archives and documents with Windows Defender. */
+  scanDownloads: boolean;
 }
 
 export type AfterQueue = "nothing" | "exit" | "sleep" | "shutdown";

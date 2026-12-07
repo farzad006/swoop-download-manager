@@ -371,6 +371,13 @@ pub fn show_main(app: AppHandle) {
 /// Simulates a capture from the browser, for the "Add URL" flow and testing.
 #[tauri::command]
 pub async fn capture_url(mgr: Mgr<'_>, url: String) -> Res<()> {
+    // `…/img[001-120].jpg`: one download per number, picked in the link grabber.
+    if let Some(urls) = capture::expand_batch(url.trim()) {
+        let page_url = url::Url::parse(&urls[0]).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default();
+        let links = urls.into_iter().map(|url| capture::Link { url, text: String::new() }).collect();
+        capture::capture(&mgr, Pending::Links(capture::LinksCapture { page_url, links, cookies: None, user_agent: None })).await;
+        return Ok(());
+    }
     let d = capture::DownloadCapture {
         url,
         referrer: None,

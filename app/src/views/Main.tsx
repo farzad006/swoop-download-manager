@@ -826,7 +826,7 @@ function WelcomeEmpty({ connected }: { connected: boolean }) {
       <h2 className="text-[19px] font-semibold font-[family-name:var(--font-display)]">Your downloads will appear here</h2>
       <p className="text-muted mt-1">Three easy ways to start:</p>
       <div className="mt-5 grid gap-2.5 text-left">
-        <Tip n={1} title="Paste a link" text={<>Put any download link in the box at the top, or press <Kbd>Ctrl</Kbd> + <Kbd>V</Kbd> in this window.</>} />
+        <Tip n={1} title="Paste a link" text={<>Put any download link in the box at the top, or press <Kbd>Ctrl</Kbd> + <Kbd>V</Kbd> in this window. For a numbered series, write the range in brackets: <code>…/photo[001-120].jpg</code>.</>} />
         <Tip
           n={2}
           title="Download from your browser"

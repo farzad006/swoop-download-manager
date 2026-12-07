@@ -310,7 +310,47 @@ async fn info_once(url: &str, headers: &[(String, String)], cookies_file: Option
     if misread_page(&v) {
         return Err(MISREAD.into());
     }
+    remember_lookup(url, out.stdout);
     Ok(parse_info(&v))
+}
+
+/// yt-dlp's full answers to recent lookups (`-J`), by address. A download
+/// that starts soon after hands its lookup back (`--load-info-json`) instead
+/// of having yt-dlp read the page all over again: seconds saved per video.
+static LOOKUPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, std::sync::Arc<Vec<u8>>)>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Video addresses in a lookup are signed for a while; well within that.
+const LOOKUP_REUSE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn remember_lookup(url: &str, json: Vec<u8>) {
+    let mut m = LOOKUPS.lock().unwrap();
+    m.retain(|_, (at, _)| at.elapsed() < LOOKUP_REUSE);
+    if m.len() < 50 {
+        m.insert(url.to_string(), (std::time::Instant::now(), std::sync::Arc::new(json)));
+    }
+}
+
+fn recent_lookup(url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    LOOKUPS.lock().unwrap().get(url).filter(|(at, _)| at.elapsed() < LOOKUP_REUSE).map(|(_, j)| j.clone())
+}
+
+/// A recent lookup of `url` written to a temporary file for yt-dlp; the file
+/// goes when this does.
+struct SavedLookup(PathBuf);
+
+impl SavedLookup {
+    fn for_url(url: &str) -> Option<Self> {
+        let json = recent_lookup(url)?;
+        let path = std::env::temp_dir().join(format!("swoop-lookup-{}-{:x}.info.json", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()));
+        std::fs::write(&path, json.as_slice()).ok()?;
+        Some(Self(path))
+    }
+}
+
+impl Drop for SavedLookup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn fsize(f: &Value) -> Option<u64> {
@@ -676,12 +716,17 @@ pub async fn download(
     // A dropped connection is retried (over IPv4); yt-dlp resumes its partial files.
     let mut retry = NetworkRetry::new(job.url);
     let (mut signed_in, mut repaired) = (true, false);
+    // The lookup made when the video was picked, if recent (see `LOOKUPS`).
+    let mut saved = SavedLookup::for_url(job.url);
     loop {
-        match download_once(&job, signed_in, &cancel, &mut on_progress, retry.ipv4, retry.browser).await {
+        let from = saved.as_ref().map(|s| s.0.as_path());
+        match download_once(&job, signed_in, &cancel, &mut on_progress, retry.ipv4, retry.browser, from).await {
             Ok(r) => {
                 retry.succeeded();
                 return Ok(r);
             }
+            // Anything going wrong with the saved lookup: read the page afresh.
+            Err(_) if saved.is_some() => saved = None,
             // Refused (403): try once more connecting the way a browser does.
             Err(e) if retry.try_browser(&e) => {}
             // Nothing downloadable while signed in: try once more without cookies.
@@ -710,6 +755,7 @@ async fn download_once(
     on_progress: &mut impl FnMut(VideoProgress),
     force_ipv4: bool,
     browser: bool,
+    saved_lookup: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     std::fs::create_dir_all(job.dest_dir).map_err(|e| e.to_string())?;
     let template = job.dest_dir.join(format!("{}.%(ext)s", job.stem.replace('%', "%%")));
@@ -736,7 +782,11 @@ async fn download_once(
     if browser {
         cmd.args(["--impersonate", "chrome"]);
     }
-    cmd.arg("--").arg(job.url).stdout(Stdio::piped()).stderr(Stdio::piped());
+    match saved_lookup {
+        Some(info) => cmd.arg("--load-info-json").arg(info),
+        None => cmd.arg("--").arg(job.url),
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("couldn't start yt-dlp: {e}"))?;
     let pid = child.id();
@@ -1344,6 +1394,19 @@ ERROR: [PornHub] 64d4a599b042b: No video formats found!; please report this issu
     /// How KVS sites (desisex2.com, 2026-12) give their player the file: a
     /// signed link whose file name ends in a slash.
     const KVS_PLAYER: &str = r#"var flashvars = { video_id: '4434', video_url: 'https://www.kvs.example/get_file/3/0f1e2d/4000/4434/4434.mp4/?v-acctoken=AbC&rnd=1765000000', preview_url: 'https://www.kvs.example/contents/videos_screenshots/4000/4434/preview.jpg', postfix: '.mp4/more/path' };"#;
+
+    #[test]
+    fn a_recent_lookup_is_handed_to_the_download() {
+        let url = "https://lookup-reuse-test.example/video/1";
+        assert!(SavedLookup::for_url(url).is_none(), "never looked up");
+        remember_lookup(url, br#"{"id":"1"}"#.to_vec());
+        let saved = SavedLookup::for_url(url).expect("looked up just now");
+        assert_eq!(std::fs::read(&saved.0).unwrap(), br#"{"id":"1"}"#);
+        let path = saved.0.clone();
+        drop(saved);
+        assert!(!path.exists(), "the temporary copy goes with it");
+        assert!(SavedLookup::for_url("https://lookup-reuse-test.example/video/2").is_none(), "another video");
+    }
 
     #[test]
     fn a_signed_link_ending_in_a_slash_is_found_and_matched() {

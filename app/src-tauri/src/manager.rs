@@ -16,6 +16,43 @@ use crate::model::{AfterQueue, DownloadRecord, Kind, NewDownload, ProgressEvent,
 use crate::video::{self, VideoJob};
 use crate::windows;
 
+/// Which downloads hold one of the "at once" places (`Settings::max_downloads`)
+/// and which wait for one, first come first served.
+#[derive(Default)]
+struct Gate {
+    running: HashSet<i64>,
+    waiting: Vec<i64>,
+}
+
+impl Gate {
+    /// Takes a place for `id` if one is free and nobody earlier is waiting;
+    /// otherwise puts it in line.
+    fn enter(&mut self, id: i64, max: usize) -> bool {
+        if self.running.contains(&id) {
+            return true;
+        }
+        if !self.waiting.contains(&id) {
+            self.waiting.push(id);
+        }
+        let free = if max == 0 { usize::MAX } else { max.saturating_sub(self.running.len()) };
+        let pos = self.waiting.iter().position(|w| *w == id).unwrap_or(usize::MAX);
+        if pos < free {
+            self.waiting.remove(pos);
+            self.running.insert(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `id` stopped running or waiting; true if that may let another start.
+    fn leave(&mut self, id: i64) -> bool {
+        let ran = self.running.remove(&id);
+        let waited = self.waiting.iter().position(|w| *w == id).map(|i| self.waiting.remove(i)).is_some();
+        ran || waited
+    }
+}
+
 struct Active {
     cancel: CancellationToken,
     /// Set when the queue started it, so it counts against the queue's limit.
@@ -38,6 +75,9 @@ pub struct Manager {
     /// At most two lookups run in advance at once.
     prefetch_slots: Arc<tokio::sync::Semaphore>,
     prefetch_waiting: AtomicUsize,
+    gate: Mutex<Gate>,
+    /// Rung when a place in `gate` frees up (or the limit changes).
+    gate_opened: tokio::sync::Notify,
 }
 
 impl Manager {
@@ -64,6 +104,8 @@ impl Manager {
             video_cache: video::InfoCache::new(Duration::from_secs(600)),
             prefetch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             prefetch_waiting: Default::default(),
+            gate: Default::default(),
+            gate_opened: tokio::sync::Notify::new(),
         }))
     }
 
@@ -79,6 +121,8 @@ impl Manager {
         self.db().save_settings(&s)?;
         self.global_limiter.set_rate(s.speed_limit_kbps * 1024);
         *self.settings.write().unwrap() = s;
+        // A higher limit may let waiting downloads start.
+        self.gate_opened.notify_waiters();
         Ok(())
     }
 
@@ -153,6 +197,11 @@ impl Manager {
         }
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
+            if !me.wait_for_place(id, &cancel).await {
+                // Paused while waiting.
+                me.finish(&rec, Ok(Finish::Paused { downloaded: rec.downloaded, total: rec.size }));
+                return;
+            }
             let result = match rec.kind {
                 Kind::Http => match me.run_http_refused(&rec, cancel.clone()).await {
                     Err(e) if link_died(&e.to_string()) => {
@@ -174,6 +223,34 @@ impl Manager {
             me.finish(&rec, result);
         });
         Ok(())
+    }
+
+    /// Waits until fewer than `max_downloads` others are running (see `Gate`),
+    /// showing the download as queued meanwhile. False if paused while waiting.
+    async fn wait_for_place(&self, id: i64, cancel: &CancellationToken) -> bool {
+        let mut waited = false;
+        loop {
+            // Listen before checking, so a place freed in between isn't missed.
+            let opened = self.gate_opened.notified();
+            tokio::pin!(opened);
+            opened.as_mut().enable();
+            if self.gate.lock().unwrap().enter(id, self.settings().max_downloads) {
+                if waited {
+                    let _ = self.db().mark_started(id);
+                    self.emit_record(id);
+                }
+                return true;
+            }
+            if !waited {
+                waited = true;
+                let _ = self.db().set_status(id, Status::Queued, None);
+                self.emit_record(id);
+            }
+            tokio::select! {
+                _ = &mut opened => {}
+                _ = cancel.cancelled() => return false,
+            }
+        }
     }
 
     fn emit_progress(&self, ev: ProgressEvent) {
@@ -401,6 +478,9 @@ impl Manager {
 
     fn finish(self: &Arc<Self>, rec: &DownloadRecord, result: Result<Finish>) {
         self.active.lock().unwrap().remove(&rec.id);
+        if self.gate.lock().unwrap().leave(rec.id) {
+            self.gate_opened.notify_waiters();
+        }
         let id = rec.id;
         let (status, error) = match &result {
             Ok(Finish::Completed { path, bytes }) => {
@@ -411,6 +491,9 @@ impl Manager {
                 let _ = db.set_status(id, Status::Completed, None);
                 drop(db);
                 crate::notify::download_complete(&self.app, &name, path.clone());
+                if self.settings().scan_downloads && worth_scanning(path) {
+                    self.scan(id, path.clone());
+                }
                 (Status::Completed, None)
             }
             Ok(Finish::Paused { downloaded, total }) => {
@@ -441,6 +524,23 @@ impl Manager {
         });
         self.emit_record(id);
         self.pump();
+    }
+
+    /// Has Windows Defender scan a finished file (in the background). If it
+    /// finds a threat, Defender deals with it (usually quarantine) and the
+    /// download is marked failed with an explanation.
+    fn scan(self: &Arc<Self>, id: i64, path: PathBuf) {
+        let me = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(threat) = defender_scan(&path).await else { return };
+            if !threat {
+                return;
+            }
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let _ = me.db().set_status(id, Status::Failed, Some(THREAT_FOUND));
+            me.emit_record(id);
+            let _ = me.app.notification().builder().title("Threat found in a download").body(format!("Windows Defender found a threat in {name} and dealt with it.")).show();
+        });
     }
 
     pub fn pause(&self, id: i64) {
@@ -688,6 +788,31 @@ fn rand_token() -> u64 {
     h.finish()
 }
 
+pub const THREAT_FOUND: &str = "Windows Defender found a threat in this file and dealt with it (usually by moving it to quarantine). See Windows Security → Protection history.";
+
+/// Videos and music are left alone: big, slow to scan, and not where threats hide.
+fn worth_scanning(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    !matches!(category_for(&name), "Video" | "Music")
+}
+
+/// Scans one file with Windows Defender's command-line scanner. `Some(true)`
+/// if it found a threat, `Some(false)` if clean, `None` if it couldn't scan
+/// (Defender missing or switched off for another antivirus).
+async fn defender_scan(path: &Path) -> Option<bool> {
+    let exe = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files")).join(r"Windows Defender\MpCmdRun.exe");
+    if !exe.is_file() {
+        return None;
+    }
+    let out = video::command(&exe).args(["-Scan", "-ScanType", "3", "-File"]).arg(path).output().await.ok()?;
+    // 0: no threat; 2: threat found (and remediated). Anything else: couldn't scan.
+    match out.status.code() {
+        Some(0) => Some(false),
+        Some(2) => Some(true),
+        _ => None,
+    }
+}
+
 /// The engine's errors for a link that no longer works.
 fn link_died(err: &str) -> bool {
     err.starts_with("link expired") || err == "server returned HTTP 404"
@@ -827,6 +952,22 @@ mod tests {
             description: String::new(),
             resumable: true,
         }
+    }
+
+    #[test]
+    fn downloads_take_turns_first_come_first_served() {
+        let max = 2;
+        let mut g = Gate::default();
+        assert!(g.enter(1, max) && g.enter(2, max), "free places are taken at once");
+        assert!(!g.enter(3, max) && !g.enter(4, max), "the rest wait");
+        assert!(g.enter(1, max), "asking again while running changes nothing");
+        assert!(g.leave(1), "a place freed");
+        assert!(!g.enter(4, max), "4 came after 3");
+        assert!(g.enter(3, max));
+        assert!(g.leave(4), "paused while waiting");
+        assert!(!g.leave(4), "already gone");
+        assert!(g.leave(2) && g.leave(3));
+        assert!((10..30).all(|id| g.enter(id, 0)), "0 means no limit");
     }
 
     #[test]

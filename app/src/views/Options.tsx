@@ -202,6 +202,13 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
                   ))}
                 </Select>
               </SettingRow>
+              <SettingRow title="Downloads at the same time" description="The rest wait their turn and start as others finish. Fewer at once means each one finishes sooner.">
+                <Select value={s.maxDownloads ?? 4} onChange={(e) => set("maxDownloads", Number(e.target.value))} aria-label="Downloads at the same time">
+                  {[1, 2, 3, 4, 6, 8, 12, 0].map((n) => (
+                    <option key={n} value={n}>{n === 0 ? "No limit" : n}{n === 4 ? " (recommended)" : ""}</option>
+                  ))}
+                </Select>
+              </SettingRow>
             </>
           )}
 
@@ -273,6 +280,9 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
             <>
               <SettingRow title="Proxy" description="Leave empty to use Windows' proxy settings. Example: http://127.0.0.1:8080 or socks5://127.0.0.1:1080">
                 <TextInput className="w-64" value={s.proxy ?? ""} onChange={(e) => set("proxy", e.target.value || null)} aria-label="Proxy" placeholder="System proxy" />
+              </SettingRow>
+              <SettingRow title="Scan finished downloads" description="Windows Defender checks each finished program, archive and document (videos and music are skipped). A threat is dealt with by Defender and the download is marked.">
+                <Switch label="Scan finished downloads" checked={!!s.scanDownloads} onChange={(v) => set("scanDownloads", v)} />
               </SettingRow>
               <SettingRow title="Retries" description="How often a dropped connection is retried before the download stops.">
                 <TextInput type="number" min={0} max={100} className="w-24" value={s.maxRetries} onChange={(e) => set("maxRetries", Number(e.target.value))} aria-label="Retries" />
