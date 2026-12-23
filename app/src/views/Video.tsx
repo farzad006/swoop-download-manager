@@ -1,23 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Clock, Download, Film, Loader2, Music, ShieldAlert } from "lucide-react";
-import { api, fmtBytes, MAIN_QUEUE, MediaStream, VideoChoice, VideoInfoResult } from "../api";
-import { Badge, Button, Check, Field, FolderInput, TextInput } from "../components/ui";
+import { useEffect, useState } from "react";
+import { FileVideo, Film, Loader2, Lock, Music, RotateCcw, TriangleAlert } from "lucide-react";
+import { api, fmtBytes, joinPath, MAIN_QUEUE, MediaStream, VideoCapture, VideoInfoResult, thisWindow } from "../api";
+import { SaveAs, splitPath } from "../components/SaveAs";
+import { Button } from "../components/ui";
 
 function safeName(s: string) {
-  return s.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").replace(/[. ]+$/, "").slice(0, 180) || "video";
-}
-
-function qualityName(c: VideoChoice): { title: string; sub: string } {
-  if (c.id === "audio") return { title: "Audio only", sub: "MP3, for music and podcasts" };
-  if (c.id === "best") return { title: "Best available", sub: c.height ? `${c.height}p, the highest the site offers` : "Highest the site offers" };
-  const h = c.height ?? 0;
-  if (h >= 2160) return { title: "4K Ultra HD", sub: `${h}p` };
-  if (h >= 1440) return { title: "2K Quad HD", sub: `${h}p` };
-  if (h >= 1080) return { title: "Full HD", sub: `${h}p` };
-  if (h >= 720) return { title: "HD", sub: `${h}p` };
-  if (h >= 480) return { title: "Standard", sub: `${h}p` };
-  return { title: "Small", sub: `${h}p, smallest file` };
+  return s.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 150).replace(/[. ]+$/, "") || "video";
 }
 
 function fileNameOf(url: string) {
@@ -27,231 +15,202 @@ function fileNameOf(url: string) {
     return url;
   }
 }
+const extOf = (url: string) => fileNameOf(url).match(/\.(mp4|webm|mkv|mov|m4v|flv|3gp|ts|mp3|m4a|ogg)$/i)?.[1]?.toLowerCase() ?? "mp4";
 
 /** Whole video files from the page, without the short hover previews many
- *  video sites play (they're small); the one the clicked player shows comes first. */
-export function likelyVideos(streams: MediaStream[], max = 3): MediaStream[] {
-  return streams.filter((s) => s.kind === "file" && (s.size == null || s.size >= 2_000_000)).slice(0, max);
+ *  video sites play (they're small); the one its player shows comes first. */
+export function likelyVideos(streams: MediaStream[], max = 8): MediaStream[] {
+  const files = streams.filter((s) => s.kind === "file" && (s.playing || s.size == null || s.size >= 2_000_000));
+  return files.sort((a, b) => Number(!!b.playing) - Number(!!a.playing)).slice(0, max);
 }
 
-/** Quality picker for "Download this video". */
+interface Row {
+  key: string;
+  label: string;
+  ext: string;
+  size: string;
+  /** A file on the page, not a quality of its video. */
+  file?: string;
+}
+
+/** What can be asked for before it's known what there is: that quality, or the next lower one. */
+const ANY: [string, string][] = [
+  ["best", "Best quality"],
+  ["h1080", "1080p"],
+  ["h720", "720p"],
+  ["h480", "480p"],
+  ["h360", "360p"],
+  ["audio", "Audio only (MP3)"],
+];
+
+/** "Download video": every quality of a page's video, and the video files on the page. */
 export default function Video({ token }: { token: string }) {
+  const [cap, setCap] = useState<VideoCapture | null>(null);
   const [res, setRes] = useState<VideoInfoResult | null>(null);
-  const [loadErr, setLoadErr] = useState<string | null>(null);
-  const [choice, setChoice] = useState<string | null>(null);
-  const [name, setName] = useState("");
-  const [dir, setDir] = useState("");
+  const [picked, setPicked] = useState<string | null>(null);
+  const [usual, setUsual] = useState("h1080");
+  const [dirs, setDirs] = useState<Record<string, string>>({});
+  const [path, setPath] = useState<string | null>(null);
+  const [trouble, setTrouble] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [remember, setRemember] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const win = getCurrentWindow();
+  const win = thisWindow();
 
-  // Files the browser already loaded while playing (the playing one first),
-  // offered straight away while yt-dlp looks for every quality.
-  const [playing, setPlaying] = useState<MediaStream[]>([]);
-  const [pageTitle, setPageTitle] = useState("");
+  const look = () => {
+    setRes(null);
+    setTrouble(null);
+    api.videoInfo(token).then(setRes, (e) => setRes({ info: null, sourceUrl: null, error: String(e), title: null, pageUrl: "", streams: [] }));
+  };
   useEffect(() => {
-    api
-      .pending(token)
-      .then((p) => {
-        if (p.type !== "video") return;
-        setPlaying(likelyVideos(p.streams));
-        setPageTitle(p.title ?? "");
-      })
-      .catch(() => {});
-  }, [token]);
+    api.pending(token).then((p) => p.type === "video" && setCap(p)).catch(() => {});
+    api.settings().then((s) => /^(best|audio|h\d+)$/.test(s.videoClickAction) && setUsual(s.videoClickAction));
+    for (const ext of ["mp4", "mp3"]) api.placement(`x.${ext}`).then((p) => setDirs((d) => ({ ...d, [ext]: p.destDir })));
+    look();
+  }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    api
-      .videoInfo(token)
-      .then((r) => {
-        setRes(r);
-        setName(safeName(r.info?.title ?? r.title ?? "video"));
-      })
-      .catch((e) => setLoadErr(String(e)));
-  }, [token]);
+  const info = res?.info;
+  const locked = !!res?.error?.includes("DRM");
+  const size = (n: number | null | undefined, approx?: boolean) => (n ? `${approx ? "≈ " : ""}${fmtBytes(n)}` : "");
+  const qualities: Row[] = info
+    ? info.choices.filter((c) => c.id !== "best" || info.choices.length <= 2).map((c) => ({ key: c.id, label: c.label, ext: c.ext ?? (c.id === "audio" ? "mp3" : "mp4"), size: size(c.size, c.approx) }))
+    : res
+      ? []
+      : ANY.map(([key, label]) => ({ key, label, ext: key === "audio" ? "mp3" : "mp4", size: "" }));
+  const files: Row[] = locked
+    ? []
+    : likelyVideos(res?.streams ?? cap?.streams ?? []).map((s) => ({ key: s.url, label: s.playing ? "The file this page is playing" : fileNameOf(s.url), ext: extOf(s.url), size: size(s.size), file: s.url }));
+  const rows = [...qualities, ...files];
 
-  // Full HD is the sweet spot: sharp on most screens, sensible size.
-  const recommended = useMemo(() => {
-    const cs = res?.info?.choices ?? [];
-    return cs.find((c) => c.id === "h1080")?.id ?? cs.find((c) => c.id.startsWith("h"))?.id ?? cs[0]?.id ?? "best";
-  }, [res]);
-  const picked = choice ?? recommended;
-  const ext = picked === "audio" ? ".mp3" : ".mp4";
-  useEffect(() => {
-    api.placement(`x${ext}`).then((p) => setDir(p.destDir));
-  }, [ext]);
+  // The usual quality or the next lower one there is; a page that couldn't be read leaves its files.
+  const height = (key: string) => (key === "best" ? 99999 : Number(key.slice(1)) || 0);
+  const first = qualities.find((r) => r.key === usual) ?? qualities.find((r) => /^h\d/.test(r.key) && height(r.key) <= height(usual)) ?? qualities[0] ?? files[0];
+  const row = rows.find((r) => r.key === picked) ?? first;
 
-  // Short hover previews (a few hundred KB) are left out, as above.
-  const directFiles = likelyVideos(res?.streams ?? [], 8);
-  const drm = res?.error?.includes("DRM");
+  const title = info?.title ?? res?.title ?? cap?.title ?? "";
+  const known = title || !row?.file ? title : fileNameOf(row.file).replace(/\.\w+$/, "");
+  const dir = dirs[row?.ext === "mp3" || row?.ext === "m4a" || row?.ext === "ogg" ? "mp3" : "mp4"] ?? "";
+  // What was typed stays; only its ending follows the quality.
+  const shown = row ? (path == null ? joinPath(dir, `${safeName(known)}.${row.ext}`) : path.replace(/\.(mp4|webm|mkv|mov|m4v|flv|3gp|ts|mp3|m4a|ogg)$/i, `.${row.ext}`)) : "";
 
-  const close = async () => {
+  const cancel = async () => {
     await api.closePending(token);
     await win.close();
   };
-
-  const add = async (start: boolean) => {
-    if (!res?.sourceUrl) return;
+  const go = async (start: boolean) => {
+    const [destDir, fileName] = splitPath(shown);
+    if (!row || !fileName) return;
     setBusy(true);
     try {
-      await api.addVideo({ token, sourceUrl: res.sourceUrl, choice: picked, fileName: name + ext, destDir: dir, start, queueId: start ? null : MAIN_QUEUE });
-      if (remember) {
-        // Next time the video button downloads straight away in this quality.
-        const s = await api.settings();
-        await api.saveSettings({ ...s, videoClickAction: picked });
-      }
-      await close();
+      if (row.file) await api.addStreamDirect({ token, url: row.file, fileName, destDir, start });
+      else await api.addVideo({ token, sourceUrl: res?.sourceUrl ?? null, choice: row.key, fileName, destDir, start, queueId: start ? null : MAIN_QUEUE });
+      await cancel();
     } catch (e) {
-      setErr(String(e));
+      setTrouble(String(e));
       setBusy(false);
     }
   };
 
-  const addDirect = async (url: string) => {
-    // Named after the video's title when known: links are often just "659700.mp4".
-    const fromUrl = fileNameOf(url);
-    const urlExt = fromUrl.match(/\.(mp4|webm|mkv|mov|m4v|flv|3gp|ts)$/i)?.[0] ?? ".mp4";
-    const title = name || pageTitle;
-    const fileName = title ? safeName(title) + urlExt : fromUrl.includes(".") ? fromUrl : "video.mp4";
-    try {
-      const p = await api.placement(fileName);
-      await api.addStreamDirect({ token, url, fileName, destDir: p.destDir, start: true });
-      await close();
-    } catch (e) {
-      setErr(String(e));
-    }
-  };
+  const minutes = info?.duration ? `${Math.floor(info.duration / 60)}:${String(Math.round(info.duration % 60)).padStart(2, "0")}` : "";
+  let site = "";
+  try {
+    site = new URL(info?.webpageUrl ?? cap?.pageUrl ?? "").hostname.replace(/^www\./, "");
+  } catch {
+    /* not known yet */
+  }
 
-  if (!res && !loadErr) {
+  if (locked) {
     return (
-      <div className="h-full flex flex-col bg-surface text-muted">
-        <div className="flex-1 grid place-items-center">
-          <div className="text-center">
-            <Loader2 className="animate-spin mx-auto mb-3 text-accent" size={28} />
-            <div className="font-medium text-fg">{playing.length ? "Looking for every quality…" : "Looking at the video…"}</div>
-            <div className="text-[12.5px] mt-0.5">This takes a few seconds.</div>
+      <div className="h-full flex flex-col bg-bg" onKeyDown={(e) => e.key === "Escape" && cancel()}>
+        <div className="flex-1 grid place-items-center px-10 text-center">
+          <div>
+            <span className="size-16 mx-auto mb-4 rounded-full bg-danger-soft text-danger grid place-items-center">
+              <Lock size={30} />
+            </span>
+            <div className="text-[17px] font-semibold font-[family-name:var(--font-display)]">This video can't be downloaded</div>
+            <p className="text-muted mt-1.5">{res?.error}</p>
           </div>
         </div>
-        {playing.length > 0 && (
-          <div className="px-6 pb-5">
-            <div className="font-medium text-fg mb-1">Don't want to wait?</div>
-            <div className="text-[12.5px] mb-2">Download the video your browser is playing, in the quality it's playing.</div>
-            <div className="border border-line rounded-xl divide-y divide-line">
-              {playing.map((s, i) => (
-                <div key={s.url} className="flex items-center gap-2 h-11 px-3">
-                  <Film size={15} className="text-rose-500 shrink-0" />
-                  <span className="flex-1 truncate text-[12.5px] text-fg" title={s.url}>{fileNameOf(s.url)}</span>
-                  {i === 0 && playing.length > 1 && <Badge tone="accent">Playing</Badge>}
-                  <span className="text-[12px]">{fmtBytes(s.size ?? null)}</span>
-                  <Button size="sm" variant={i === 0 ? "primary" : undefined} icon={Download} onClick={() => addDirect(s.url)}>Download</Button>
-                </div>
-              ))}
-            </div>
-            {err && <div className="text-danger pt-2">{err}</div>}
-          </div>
-        )}
+        <div className="flex justify-end px-4 py-3 border-t border-line-strong bg-surface-2">
+          <Button autoFocus className="w-[84px]" onClick={cancel}>Close</Button>
+        </div>
       </div>
     );
   }
 
-  const info = res?.info;
+  const list = (rows: Row[]) =>
+    rows.map((r) => (
+      <label key={r.key} className={`flex items-center gap-2.5 h-[30px] px-3 border-b border-line last:border-0 ${row?.key === r.key ? "bg-selected" : "hover:bg-hover"}`} onDoubleClick={() => go(true)}>
+        <input type="radio" name="what" className="accent-[var(--color-accent)]" checked={row?.key === r.key} onChange={() => setPicked(r.key)} />
+        {r.file ? <FileVideo size={15} className="shrink-0 text-sky-500" /> : r.key === "audio" ? <Music size={15} className="shrink-0 text-violet-500" /> : <Film size={15} className="shrink-0 text-rose-500" />}
+        <span className="flex-1 truncate" title={r.file}>{r.label}</span>
+        <span className="w-12 text-muted uppercase text-[12px]">{r.ext}</span>
+        <span className="w-20 text-right tabular-nums">{r.size}</span>
+      </label>
+    ));
+
   return (
-    <div className="h-full flex flex-col bg-surface" onKeyDown={(e) => e.key === "Escape" && close()}>
-      {info ? (
-        <>
-          <div className="flex gap-4 px-6 pt-5 pb-4">
-            {info.thumbnail ? (
-              <img src={info.thumbnail} alt="" className="w-[150px] h-[84px] object-cover rounded-xl border border-line shrink-0" />
-            ) : (
-              <span className="w-[150px] h-[84px] rounded-xl bg-rose-500/12 text-rose-500 grid place-items-center shrink-0"><Film size={30} /></span>
-            )}
-            <div className="min-w-0">
-              <div className="font-semibold text-[15px] line-clamp-2 font-[family-name:var(--font-display)]">{info.title}</div>
-              <div className="text-muted text-[12.5px] mt-1 flex items-center gap-2 flex-wrap">
-                {info.extractor && <span>{info.extractor}</span>}
-                {info.duration ? <span>· {Math.floor(info.duration / 60)}:{String(Math.round(info.duration % 60)).padStart(2, "0")}</span> : null}
-                {info.isLive && <Badge tone="danger">Live, records until stopped</Badge>}
-              </div>
-            </div>
-          </div>
-          <div className="flex-1 overflow-auto px-6 space-y-4">
-            <div>
-              <span className="block text-[12.5px] font-medium text-muted mb-1.5">Quality</span>
-              <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Quality">
-                {info.choices.filter((c) => c.id !== "best" || info.choices.length <= 2).map((c) => {
-                  const q = qualityName(c);
-                  const on = picked === c.id;
-                  return (
-                    <button
-                      key={c.id}
-                      role="radio"
-                      aria-checked={on}
-                      onClick={() => setChoice(c.id)}
-                      className={`text-left p-3 rounded-xl border transition-colors cursor-pointer ${on ? "border-accent bg-accent-soft ring-1 ring-accent" : "border-line hover:bg-hover"}`}
-                    >
-                      <div className="flex items-center gap-2">
-                        {c.id === "audio" ? <Music size={15} className="text-violet-500" /> : <Film size={15} className="text-rose-500" />}
-                        <span className="font-medium">{q.title}</span>
-                        {c.id === recommended && <Badge tone="accent">Recommended</Badge>}
-                      </div>
-                      <div className="text-[12px] text-muted mt-0.5">{q.sub}{c.size ? ` · about ${fmtBytes(c.size)}` : ""}</div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <Field label="File name">
-              <div className="flex items-center gap-2">
-                <TextInput className="flex-1 min-w-0" value={name} onChange={(e) => setName(e.target.value)} aria-label="File name" />
-                <span className="text-muted w-10">{ext}</span>
-              </div>
-            </Field>
-            <Field label="Save to">
-              <FolderInput value={dir} onChange={setDir} />
-            </Field>
-            <Check
-              checked={remember}
-              onChange={setRemember}
-              label="Always download in this quality without asking (change it in Settings → Videos)"
-            />
-          </div>
-        </>
-      ) : (
-        <div className="flex-1 overflow-auto p-6 space-y-4">
-          <div className={`flex gap-3 items-start p-4 rounded-xl ${drm ? "bg-danger-soft" : "bg-warn-soft"}`}>
-            <ShieldAlert size={20} className={`${drm ? "text-danger" : "text-warn"} shrink-0`} />
-            <div>
-              <div className="font-medium">{drm ? "This video is copy-protected" : "Swoop couldn't read this video"}</div>
-              <div className="text-muted text-[12.5px] mt-0.5">{drm ? "Streaming services like Netflix and Disney+ lock their videos (DRM), so they can't be saved." : (loadErr ?? res?.error ?? "No downloadable video was found on this page.") + (directFiles.length > 0 ? " You can still download one of the video files below." : "")}</div>
-            </div>
-          </div>
-          {!drm && directFiles.length > 0 && (
-            <div>
-              <div className="font-medium mb-2">Video files found on the page</div>
-              <div className="border border-line rounded-xl divide-y divide-line">
-                {directFiles.map((s) => (
-                  <div key={s.url} className="flex items-center gap-2 h-11 px-3">
-                    <span className="flex-1 truncate text-[12.5px]" title={s.url}>{decodeURIComponent(new URL(s.url).pathname.split("/").pop() || s.url)}</span>
-                    <span className="text-muted text-[12px]">{fmtBytes(s.size ?? null)}</span>
-                    <Button size="sm" icon={Download} onClick={() => addDirect(s.url)}>Download</Button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
+    <form
+      className="h-full flex flex-col bg-bg"
+      onKeyDown={(e) => e.key === "Escape" && cancel()}
+      onSubmit={(e) => {
+        e.preventDefault();
+        go(true);
+      }}
+    >
+      <div className="flex gap-3.5 px-4 pt-4 pb-3 items-center">
+        {info?.thumbnail ? (
+          <img src={info.thumbnail} alt="" referrerPolicy="no-referrer" className="w-[128px] h-[72px] object-cover rounded-lg border border-line-strong shrink-0 bg-sunken" />
+        ) : (
+          <span className="w-[128px] h-[72px] rounded-lg bg-sunken text-faint grid place-items-center shrink-0"><Film size={28} /></span>
+        )}
+        <div className="min-w-0">
+          <div className="font-semibold text-[14.5px] line-clamp-2" title={title}>{title || "Video"}</div>
+          <div className="text-muted mt-0.5">{[site, minutes, info?.isLive && "live, records until stopped"].filter(Boolean).join(" · ")}</div>
         </div>
-      )}
-      {err && <div className="text-danger px-6 pt-2">{err}</div>}
-      <div className="flex items-center gap-2 px-6 py-4 border-t border-line bg-surface-2 mt-3">
-        <Button variant="ghost" onClick={close}>{info ? "Cancel" : "Close"}</Button>
-        {info && (
-          <div className="ml-auto flex gap-2">
-            <Button icon={Clock} onClick={() => add(false)} disabled={busy || !name}>Later</Button>
-            <Button variant="primary" icon={Download} autoFocus onClick={() => add(true)} disabled={busy || !name}>Download</Button>
+      </div>
+
+      <div className="flex-1 min-h-0 overflow-auto px-4">
+        {res && !info && (
+          <div className="flex items-start gap-2.5 mb-3 p-3 rounded-xl bg-warn-soft">
+            <TriangleAlert size={17} className="text-warn shrink-0 mt-px" />
+            <span className="flex-1">
+              {res.error ?? "No video was found on this page."}
+              {files.length > 0 && " These video files are on the page:"}
+            </span>
+            <Button type="button" size="sm" icon={RotateCcw} onClick={look}>Look again</Button>
+          </div>
+        )}
+        {qualities.length > 0 && (
+          <div className="border border-line-strong rounded-xl bg-surface overflow-hidden">
+            <div className="flex items-center gap-2 h-[26px] px-3 bg-surface-2 border-b border-line-strong text-muted text-[12.5px]">
+              <span className="flex-1 flex items-center gap-2">
+                {res ? "Quality" : <><Loader2 size={13} className="animate-spin" /> Finding every quality… you can start right away.</>}
+              </span>
+              <span className="w-12">Type</span>
+              <span className="w-20 text-right">Size</span>
+            </div>
+            {list(qualities)}
+          </div>
+        )}
+        {files.length > 0 && (
+          <div className="mt-3">
+            {qualities.length > 0 && <div className="text-muted mb-1">Or a video file from the page</div>}
+            <div className="border border-line-strong rounded-xl bg-surface overflow-hidden">{list(files)}</div>
           </div>
         )}
       </div>
-    </div>
+
+      {row && (
+        <div className="px-4 pt-3 pb-3.5 grid grid-cols-[56px_1fr] gap-x-2.5 items-center">
+          <span className="text-muted">Save as</span>
+          <SaveAs value={shown} onChange={setPath} />
+        </div>
+      )}
+      {trouble && <div className="text-danger px-4 pb-2.5">{trouble}</div>}
+      <div className="flex items-center gap-2 px-4 py-3 border-t border-line-strong bg-surface-2">
+        <Button type="button" onClick={() => go(false)} disabled={busy || !row} title="Puts it in the list without downloading it now">Download Later</Button>
+        <Button type="submit" variant="primary" autoFocus className="ml-auto min-w-[130px]" disabled={busy || !row}>Start Download</Button>
+        <Button type="button" className="w-[84px]" onClick={cancel}>Cancel</Button>
+      </div>
+    </form>
   );
 }

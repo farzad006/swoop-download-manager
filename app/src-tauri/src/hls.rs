@@ -1,46 +1,34 @@
-//! HLS streams (`.m3u8`) downloaded by Swoop itself: the playlist is read,
-//! its pieces fetched several at a time, and ffmpeg joins them without
-//! re-encoding. Starting yt-dlp costs ~5 s on a slow PC before it reads a
-//! byte, and it then reads the playlist again; this way a typical 30 MB
-//! stream takes a few seconds in all. Anything unusual (encrypted pieces,
-//! byte ranges, live streams, audio in its own playlist, audio only) is left
-//! to yt-dlp, and so is any stream this can't finish.
+//! HLS streams (`.m3u8`): reads their playlists, so that Swoop can offer the
+//! qualities and fetch the pieces itself (see fetch.rs) instead of having
+//! yt-dlp read it all again. Anything unusual (encrypted pieces, live streams)
+//! is left to yt-dlp.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use swoop_engine::{Client, HeaderMap};
-use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::video::{Choice, VideoInfo, VideoJob, VideoProgress};
+use crate::fetch::{Fail, Piece, Plan, Source, Track};
+use crate::video::{Choice, VideoInfo, VideoJob};
 
 /// True for addresses whose path ends in `.m3u8`.
 pub fn is_hls(url: &str) -> bool {
     Url::parse(url).is_ok_and(|u| u.path().to_ascii_lowercase().ends_with(".m3u8"))
 }
 
-/// Whether a download is one this module takes on (before yt-dlp).
-pub fn takes(job: &VideoJob<'_>) -> bool {
-    is_hls(job.url) && job.choice != "audio" && job.speed_limit_kbps == 0
-}
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Variant {
     pub url: String,
     pub bandwidth: u64,
+    /// Bits per second on average, when it says so.
+    pub average: Option<u64>,
     pub height: Option<u32>,
+    /// The playlist with its sound, when that's a stream of its own.
+    pub sound: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Media {
-    /// fMP4 streams' header piece (`#EXT-X-MAP`), joined in front.
-    pub init: Option<String>,
-    pub segments: Vec<String>,
+    pub pieces: Vec<Piece>,
     pub duration: f64,
 }
 
@@ -78,6 +66,18 @@ fn attr<'a>(a: &'a [(String, String)], key: &str) -> Option<&'a str> {
     a.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
+/// `length@offset`; without an offset it carries on from `after`, the end of
+/// the piece before.
+fn byte_range(s: &str, after: Option<u64>) -> Result<(u64, u64), String> {
+    let (length, offset) = s.split_once('@').map_or((s, None), |(l, o)| (l, Some(o)));
+    let length: u64 = length.trim().parse().ok().filter(|l| *l > 0).ok_or("a piece of no length")?;
+    let from = match offset {
+        Some(o) => o.trim().parse().map_err(|_| "a piece that starts nowhere")?,
+        None => after.ok_or("a piece that follows nothing")?,
+    };
+    Ok((from, from + length - 1))
+}
+
 /// Reads a playlist; `base` is the address it came from (pieces may be
 /// relative to it). An error means "not for us": yt-dlp takes over.
 pub fn parse(text: &str, base: &str) -> Result<Playlist, String> {
@@ -88,46 +88,58 @@ pub fn parse(text: &str, base: &str) -> Result<Playlist, String> {
         return Err("not an HLS playlist".into());
     }
     let (mut variants, mut media, mut ended) = (Vec::new(), Media::default(), false);
-    let mut quality: Option<(u64, Option<u32>)> = None;
+    let mut quality: Option<(Variant, Option<String>)> = None;
+    // Sound of its own: (group, address, whether it's the usual one).
+    let mut sounds: Vec<(String, String, bool)> = Vec::new();
+    let mut header: Option<Piece> = None;
+    let mut range: Option<String> = None;
     for line in lines {
         if let Some(a) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             let a = attributes(a);
-            let bandwidth = attr(&a, "BANDWIDTH").and_then(|b| b.parse().ok()).unwrap_or(0);
+            let number = |k: &str| attr(&a, k).and_then(|b| b.parse().ok());
             let height = attr(&a, "RESOLUTION").and_then(|r| r.split(['x', 'X']).nth(1)).and_then(|h| h.trim().parse().ok());
-            quality = Some((bandwidth, height));
+            let v = Variant { bandwidth: number("BANDWIDTH").unwrap_or(0), average: number("AVERAGE-BANDWIDTH"), height, ..Default::default() };
+            quality = Some((v, attr(&a, "AUDIO").map(str::to_owned)));
         } else if let Some(a) = line.strip_prefix("#EXT-X-MEDIA:") {
             let a = attributes(a);
-            if attr(&a, "TYPE") == Some("AUDIO") && attr(&a, "URI").is_some() {
-                return Err("the sound is a separate stream".into());
+            if let (Some("AUDIO"), Some(uri)) = (attr(&a, "TYPE"), attr(&a, "URI")) {
+                sounds.push((attr(&a, "GROUP-ID").unwrap_or_default().into(), join(uri)?, attr(&a, "DEFAULT") == Some("YES")));
             }
         } else if let Some(a) = line.strip_prefix("#EXT-X-KEY:") {
             if attr(&attributes(a), "METHOD").is_some_and(|m| m != "NONE") {
                 return Err("the stream is encrypted".into());
             }
         } else if let Some(a) = line.strip_prefix("#EXT-X-MAP:") {
+            // The header piece of fMP4 streams goes in front of what follows.
             let a = attributes(a);
-            if attr(&a, "BYTERANGE").is_some() {
-                return Err("the stream uses byte ranges".into());
+            let url = join(attr(&a, "URI").ok_or("a header piece without an address")?)?;
+            let piece = Piece { url, range: attr(&a, "BYTERANGE").map(|r| byte_range(r, Some(0))).transpose()? };
+            if header.as_ref() != Some(&piece) {
+                media.pieces.push(piece.clone());
+                header = Some(piece);
             }
-            media.init = Some(join(attr(&a, "URI").ok_or("a header piece without an address")?)?);
-        } else if line.starts_with("#EXT-X-BYTERANGE") {
-            return Err("the stream uses byte ranges".into());
+        } else if let Some(r) = line.strip_prefix("#EXT-X-BYTERANGE:") {
+            range = Some(r.to_string());
         } else if let Some(d) = line.strip_prefix("#EXTINF:") {
             media.duration += d.split(',').next().and_then(|x| x.trim().parse::<f64>().ok()).unwrap_or(0.0);
-        } else if line == "#EXT-X-ENDLIST" {
+        } else if line == "#EXT-X-ENDLIST" || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
             ended = true;
         } else if line.starts_with('#') {
             // Other tags don't matter here.
-        } else if let Some((bandwidth, height)) = quality.take() {
-            variants.push(Variant { url: join(line)?, bandwidth, height });
+        } else if let Some((v, group)) = quality.take() {
+            variants.push((Variant { url: join(line)?, ..v }, group));
         } else {
-            media.segments.push(join(line)?);
+            let url = join(line)?;
+            let after = media.pieces.last().filter(|p| p.url == url).and_then(|p| p.range).map(|(_, to)| to + 1);
+            let range = range.take().map(|r| byte_range(&r, after)).transpose()?;
+            media.pieces.push(Piece { url, range });
         }
     }
     if !variants.is_empty() {
-        return Ok(Playlist::Master(variants));
+        let sound_of = |group: &str| sounds.iter().filter(|(g, _, _)| g == group).min_by_key(|(_, _, usual)| !usual).map(|(_, url, _)| url.clone());
+        return Ok(Playlist::Master(variants.into_iter().map(|(v, group)| Variant { sound: group.and_then(|g| sound_of(&g)), ..v }).collect()));
     }
-    if media.segments.is_empty() {
+    if media.duration == 0.0 {
         return Err("the playlist is empty".into());
     }
     if !ended {
@@ -136,256 +148,108 @@ pub fn parse(text: &str, base: &str) -> Result<Playlist, String> {
     Ok(Playlist::Media(media))
 }
 
-/// The quality to download: `best`, or the tallest no taller than `h<height>`
-/// (the smallest if all are taller). `None` for audio only.
+/// The quality to download: `best` (also for its sound alone), or the tallest
+/// no taller than `h<height>` (the smallest if all are taller).
 pub fn pick<'a>(variants: &'a [Variant], choice: &str) -> Option<&'a Variant> {
     let rank = |v: &&Variant| (v.height.unwrap_or(0), v.bandwidth);
-    match choice {
-        "audio" => None,
-        c if c.starts_with('h') => {
-            let want: u32 = c[1..].parse().ok()?;
-            variants.iter().filter(|v| v.height.is_some_and(|h| h <= want)).max_by_key(rank).or_else(|| variants.iter().min_by_key(rank))
-        }
-        _ => variants.iter().max_by_key(rank),
+    match choice.strip_prefix('h').and_then(|h| h.parse::<u32>().ok()) {
+        Some(want) => variants.iter().filter(|v| v.height.is_some_and(|h| h <= want)).max_by_key(rank).or_else(|| variants.iter().min_by_key(rank)),
+        None => variants.iter().max_by_key(rank),
     }
 }
 
-/// The quality list for the download window, like `video::parse_info`'s.
-pub fn choices(variants: &[Variant]) -> Vec<Choice> {
+/// The quality list for the download window, like `video::parse_info`'s. With
+/// a duration in seconds, sizes are worked out from the bit rates.
+pub fn choices(variants: &[Variant], duration: Option<f64>) -> Vec<Choice> {
     let mut heights: Vec<u32> = variants.iter().filter_map(|v| v.height).collect();
     heights.sort_unstable_by(|a, b| b.cmp(a));
     heights.dedup();
-    let mut c = vec![Choice { id: "best".into(), label: "Best quality".into(), height: heights.first().copied(), size: None }];
-    c.extend(heights.into_iter().map(|h| Choice { id: format!("h{h}"), label: format!("{h}p"), height: Some(h), size: None }));
+    let choice = |id: String, label: String| {
+        let v = pick(variants, &id);
+        let rate = v.map(|v| v.average.unwrap_or(v.bandwidth)).filter(|r| *r > 0 && id != "audio");
+        let size = rate.zip(duration).map(|(bits, secs)| (bits as f64 / 8.0 * secs) as u64);
+        let ext = if id == "audio" { "mp3" } else { "mp4" };
+        Choice { height: v.and_then(|v| v.height).filter(|_| id != "audio"), size, approx: size.is_some(), ext: Some(ext.into()), id, label }
+    };
+    let mut c = vec![choice("best".into(), "Best quality".into())];
+    c.extend(heights.into_iter().map(|h| choice(format!("h{h}"), format!("{h}p"))));
+    c.push(choice("audio".into(), "Audio only (MP3)".into()));
     c
 }
 
-enum Failure {
-    Retry(String),
-    Fatal(String),
+async fn read(url: &str, headers: &[(String, String)], proxy: Option<&str>) -> Result<Playlist, Fail> {
+    let (at, text) = crate::fetch::text(url, headers, proxy).await?;
+    parse(&text, &at).map_err(Fail::Other)
 }
 
-async fn get_once(client: &Client, url: &str, headers: &HeaderMap) -> Result<(String, Vec<u8>), Failure> {
-    let resp = client.get(url).headers(headers.clone()).send().await.map_err(|e| Failure::Retry(e.to_string()))?;
-    let status = resp.status().as_u16();
-    if status >= 400 {
-        let msg = format!("the server answered HTTP {status}");
-        return Err(if status >= 500 || status == 429 { Failure::Retry(msg) } else { Failure::Fatal(msg) });
-    }
-    let final_url = resp.url().to_string();
-    let body = resp.bytes().await.map_err(|e| Failure::Retry(e.to_string()))?;
-    Ok((final_url, body.to_vec()))
-}
-
-/// GET with a few retries for dropped connections; refusals end it at once.
-/// Returns the address it ended up at (after redirects) and the body.
-async fn get(client: &Client, url: &str, headers: &HeaderMap) -> Result<(String, Vec<u8>), String> {
-    let mut last = String::new();
-    for attempt in 0..5u64 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
-        }
-        match tokio::time::timeout(Duration::from_secs(30), get_once(client, url, headers)).await {
-            Ok(Ok(r)) => return Ok(r),
-            Ok(Err(Failure::Fatal(e))) => return Err(e),
-            Ok(Err(Failure::Retry(e))) => last = e,
-            Err(_) => last = "the server stopped answering".into(),
-        }
-    }
-    Err(last)
-}
-
-async fn playlist(client: &Client, url: &str, headers: &HeaderMap) -> Result<Playlist, String> {
-    let (at, body) = get(client, url, headers).await?;
-    parse(&String::from_utf8_lossy(&body), &at)
-}
-
-/// The quality list of a stream, read in a second or two (yt-dlp needs ten).
-/// The title is a placeholder: the browser tab's is used (see `Manager::video_info`).
-pub async fn info(url: &str, headers: &[(String, String)]) -> Result<VideoInfo, String> {
-    let client = swoop_engine::build_client(&swoop_engine::Options::default()).map_err(|e| e.to_string())?;
-    let (choices, duration) = match playlist(&client, url, &swoop_engine::header_map(headers)).await? {
-        Playlist::Master(v) => (choices(&v), None),
-        Playlist::Media(m) => (choices(&[]), Some(m.duration)),
+/// The quality list of a stream, read in a second or less (yt-dlp needs three
+/// or more). The title is a placeholder: the browser tab's is used (see
+/// `Manager::video_info`).
+pub async fn info(url: &str, headers: &[(String, String)], proxy: Option<&str>) -> Result<VideoInfo, String> {
+    let look = async {
+        let (variants, duration) = match read(url, headers, proxy).await? {
+            Playlist::Media(m) => (vec![], Some(m.duration)),
+            Playlist::Master(v) => {
+                // One quality's playlist says how long it is.
+                let first = pick(&v, "best").map(|v| v.url.clone()).unwrap_or_default();
+                let media = tokio::time::timeout(Duration::from_secs(4), read(&first, headers, proxy)).await;
+                let duration = if let Ok(Ok(Playlist::Media(m))) = media { Some(m.duration) } else { None };
+                (v, duration)
+            }
+        };
+        Ok::<_, Fail>((choices(&variants, duration), duration))
     };
-    Ok(VideoInfo {
-        title: "video".into(),
-        thumbnail: None,
-        duration,
-        extractor: "HLS".into(),
-        webpage_url: url.into(),
-        is_live: false,
-        choices,
-    })
+    let (choices, duration) = match tokio::time::timeout(Duration::from_secs(25), look).await {
+        Ok(found) => found.map_err(Fail::text)?,
+        Err(_) => return Err(crate::video::TOO_SLOW.into()),
+    };
+    Ok(VideoInfo { title: "video".into(), thumbnail: None, duration, extractor: "HLS".into(), webpage_url: url.into(), is_live: false, choices })
 }
 
-fn piece_path(work: &Path, i: usize) -> PathBuf {
-    work.join(format!("{i:05}.seg"))
-}
-
-/// The folder for a download's pieces. Pieces from an earlier, paused run are
-/// kept if the stream still has the same number of them.
-fn work_dir(job: &VideoJob<'_>, pieces: usize) -> Result<PathBuf, String> {
-    let work = job.dest_dir.join(format!("{}.hls.part", job.stem));
-    let plan = pieces.to_string();
-    let plan_file = work.join("plan.txt");
-    if std::fs::read_to_string(&plan_file).ok().as_deref() != Some(plan.as_str()) {
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-        std::fs::write(&plan_file, &plan).map_err(|e| e.to_string())?;
+/// The pieces of a stream; the best quality's, if it offers several.
+pub async fn pieces(url: &str, headers_for: impl Fn(&str) -> Vec<(String, String)>, proxy: Option<&str>) -> Result<Vec<Piece>, Fail> {
+    let mut url = url.to_string();
+    for _ in 0..2 {
+        match read(&url, &headers_for(&url), proxy).await? {
+            Playlist::Media(m) => return Ok(m.pieces),
+            Playlist::Master(v) => match pick(&v, "best") {
+                Some(Variant { url: next, sound: None, .. }) => url = next.clone(),
+                _ => break,
+            },
+        }
     }
-    Ok(work)
+    Err(Fail::Other("a playlist of playlists".into()))
 }
 
-/// Downloads `job` (an `.m3u8`) to `<stem>.mp4`. `Ok(None)` when cancelled
-/// (pieces kept for next time); an error means "let yt-dlp do it".
-pub async fn download(job: &VideoJob<'_>, cancel: &CancellationToken, on_progress: &mut impl FnMut(VideoProgress)) -> Result<Option<PathBuf>, String> {
-    let ffmpeg = crate::video::find_binary("ffmpeg").ok_or("ffmpeg was not found")?;
-    let workers = job.connections.clamp(1, 16);
-    let opts = swoop_engine::Options { connections: workers, proxy: job.proxy.map(str::to_owned), ..Default::default() };
-    let client = swoop_engine::build_client(&opts).map_err(|e| e.to_string())?;
-    let headers = swoop_engine::header_map(job.headers);
-    on_progress(VideoProgress { phase: Some("Starting".into()), ..Default::default() });
-
-    let media = match playlist(&client, job.url, &headers).await? {
-        Playlist::Media(m) => m,
+/// What to fetch for a job whose address is a stream's.
+pub async fn plan(job: &VideoJob<'_>) -> Result<Plan, String> {
+    let cookies = job.cookies_file.map(crate::video::read_cookies).unwrap_or_default();
+    let track = |id: String, source: Source, picture: bool, sound: bool| Track {
+        id,
+        ext: "stream".into(),
+        source,
+        headers: job.headers.to_vec(),
+        cookies: cookies.clone(),
+        size: None,
+        picture,
+        sound,
+    };
+    let first = track(String::new(), Source::Playlist(job.url.into()), true, true);
+    let tracks = match read(job.url, &first.headers_for(job.url), job.proxy).await.map_err(Fail::text)? {
+        Playlist::Media(m) => vec![track("video".into(), Source::Pieces(m.pieces), true, true)],
         Playlist::Master(variants) => {
             let v = pick(&variants, job.choice).ok_or("no matching quality")?;
-            match playlist(&client, &v.url, &headers).await? {
-                Playlist::Media(m) => m,
-                Playlist::Master(_) => return Err("a playlist of playlists of playlists".into()),
+            let id = format!("video-{}-{}", v.height.unwrap_or(0), v.bandwidth);
+            let picture = |sound| track(id, Source::Playlist(v.url.clone()), true, sound);
+            let sound = v.sound.clone().map(|url| track("sound".into(), Source::Playlist(url), false, true));
+            match sound {
+                Some(sound) if job.choice == "audio" => vec![sound],
+                Some(sound) => vec![picture(false), sound],
+                None => vec![picture(true)],
             }
         }
     };
-    let pieces: Arc<Vec<String>> = Arc::new(media.init.iter().chain(media.segments.iter()).cloned().collect());
-    let work = work_dir(job, pieces.len())?;
-    match fetch_pieces(&client, &headers, &pieces, &work, workers, cancel, on_progress).await {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&work);
-            return Err(e);
-        }
-    }
-
-    on_progress(VideoProgress { phase: Some("Processing".into()), ..Default::default() });
-    let joined = work.join(if media.init.is_some() { "joined.mp4" } else { "joined.ts" });
-    let (dir, count, out) = (work.clone(), pieces.len(), joined.clone());
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let mut w = std::io::BufWriter::new(std::fs::File::create(&out)?);
-        for i in 0..count {
-            std::io::copy(&mut std::fs::File::open(piece_path(&dir, i))?, &mut w)?;
-        }
-        w.flush()
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-
-    let target = job.dest_dir.join(format!("{}.mp4", job.stem));
-    let run = crate::video::command(&ffmpeg)
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-n", "-i"])
-        .arg(&joined)
-        // Video and sound only: timed metadata in .ts streams can't go into an .mp4.
-        .args(["-map", "0:v?", "-map", "0:a?", "-c", "copy", "-movflags", "+faststart"])
-        .arg(&target)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_dir_all(&work);
-    if !run.status.success() {
-        let _ = std::fs::remove_file(&target);
-        let why = String::from_utf8_lossy(&run.stderr);
-        return Err(format!("ffmpeg couldn't join the pieces: {}", why.lines().last().unwrap_or("")));
-    }
-    Ok(Some(target))
-}
-
-/// Fetches every piece not already in `work`, `workers` at a time, reporting
-/// progress twice a second. `Ok(false)` when cancelled.
-async fn fetch_pieces(
-    client: &Client,
-    headers: &HeaderMap,
-    pieces: &Arc<Vec<String>>,
-    work: &Path,
-    workers: usize,
-    cancel: &CancellationToken,
-    on_progress: &mut impl FnMut(VideoProgress),
-) -> Result<bool, String> {
-    let (next, bytes, done) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU64::new(0)), Arc::new(AtomicUsize::new(0)));
-    for i in 0..pieces.len() {
-        if let Ok(m) = std::fs::metadata(piece_path(work, i)) {
-            bytes.fetch_add(m.len(), Ordering::Relaxed);
-            done.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    let stop = cancel.child_token();
-    let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..workers.min(pieces.len()) {
-        let (client, headers, pieces, work) = (client.clone(), headers.clone(), pieces.clone(), work.to_path_buf());
-        let (next, bytes, done, stop) = (next.clone(), bytes.clone(), done.clone(), stop.clone());
-        tasks.spawn(async move {
-            loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= pieces.len() || stop.is_cancelled() {
-                    return Ok::<(), String>(());
-                }
-                let path = piece_path(&work, i);
-                if path.is_file() {
-                    continue;
-                }
-                let data = tokio::select! {
-                    _ = stop.cancelled() => return Ok(()),
-                    r = get(&client, &pieces[i], &headers) => r?.1,
-                };
-                let tmp = path.with_extension("tmp");
-                std::fs::write(&tmp, &data).map_err(|e| e.to_string())?;
-                std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-                bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                done.fetch_add(1, Ordering::Relaxed);
-            }
-        });
-    }
-
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    let (mut last_at, mut last_bytes, mut speed) = (Instant::now(), bytes.load(Ordering::Relaxed), 0f64);
-    let mut failed: Option<String> = None;
-    loop {
-        tokio::select! {
-            r = tasks.join_next() => match r {
-                None => break,
-                Some(Ok(Ok(()))) => {}
-                Some(Ok(Err(e))) => {
-                    failed.get_or_insert(e);
-                    stop.cancel();
-                }
-                Some(Err(e)) => {
-                    failed.get_or_insert(e.to_string());
-                    stop.cancel();
-                }
-            },
-            _ = tick.tick() => {
-                let (b, d) = (bytes.load(Ordering::Relaxed), done.load(Ordering::Relaxed));
-                let secs = last_at.elapsed().as_secs_f64().max(0.001);
-                let now = (b - last_bytes) as f64 / secs;
-                speed = if speed == 0.0 { now } else { speed * 0.6 + now * 0.4 };
-                (last_at, last_bytes) = (Instant::now(), b);
-                // Pieces are about the same length: the ones done tell the total.
-                let total = (d > 0).then(|| b / d as u64 * pieces.len() as u64).map(|t| t.max(b));
-                let eta = total.filter(|_| speed > 1.0).map(|t| ((t - b) as f64 / speed) as u64);
-                on_progress(VideoProgress { downloaded: b, total, speed, eta_secs: eta, phase: None });
-            }
-        }
-    }
-    if cancel.is_cancelled() {
-        return Ok(false);
-    }
-    match failed {
-        Some(e) => Err(e),
-        None => Ok(true),
-    }
+    Ok(Plan { tracks, ext: if job.choice == "audio" { "mp3" } else { "mp4" }.into(), opens: None })
 }
 
 #[cfg(test)]
@@ -399,27 +263,55 @@ mod tests {
     fn reads_the_qualities_a_stream_offers() {
         let Ok(Playlist::Master(v)) = parse(MASTER, "https://cdn.example/hls/abc/master.m3u8?token=x") else { panic!("a master playlist") };
         assert_eq!(v.len(), 3);
-        assert_eq!(v[0], Variant { url: "https://cdn.example/hls/abc/360/index.m3u8?t=1".into(), bandwidth: 800_000, height: Some(360) }, "relative to the playlist");
+        assert_eq!(v[0], Variant { url: "https://cdn.example/hls/abc/360/index.m3u8?t=1".into(), bandwidth: 800_000, height: Some(360), ..Default::default() }, "relative to the playlist");
         assert_eq!(v[1].url, "https://cdn2.example/720/index.m3u8");
         assert_eq!(v[2].url, "https://cdn.example/hls/480/index.m3u8");
         assert_eq!(pick(&v, "best").and_then(|v| v.height), Some(720));
         assert_eq!(pick(&v, "h480").and_then(|v| v.height), Some(480));
         assert_eq!(pick(&v, "h500").and_then(|v| v.height), Some(480), "the tallest that isn't taller");
         assert_eq!(pick(&v, "h240").and_then(|v| v.height), Some(360), "all taller: the smallest");
-        assert_eq!(pick(&v, "audio"), None);
-        let ids: Vec<String> = choices(&v).into_iter().map(|c| c.id).collect();
-        assert_eq!(ids, ["best", "h720", "h480", "h360"]);
+        assert_eq!(pick(&v, "audio").and_then(|v| v.height), Some(720), "the best one's sound");
+        let list = choices(&v, Some(80.0));
+        let ids: Vec<&str> = list.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["best", "h720", "h480", "h360", "audio"]);
+        let size = |id: &str| list.iter().find(|c| c.id == id).unwrap().size;
+        assert_eq!((size("best"), size("h360"), size("audio")), (Some(25_000_000), Some(8_000_000), None), "bit rate times duration");
+        assert!(choices(&v, None).iter().all(|c| c.size.is_none() && !c.approx));
+    }
+
+    #[test]
+    fn sound_can_be_a_stream_of_its_own() {
+        let media = |more: &str| format!("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",{more}\n");
+        let master = |tags: &str| MASTER.replace("CODECS=\"avc1.4d401f,mp4a.40.2\"", "CODECS=\"avc1.4d401f,mp4a.40.2\",AUDIO=\"a\"").replace("#EXT-X-VERSION:3\n", &format!("#EXT-X-VERSION:3\n{tags}"));
+        let sound = |tags: &str| {
+            let Ok(Playlist::Master(v)) = parse(&master(tags), "https://cdn.example/hls/master.m3u8") else { panic!("a master playlist") };
+            assert_eq!(v[0].sound, None, "only for qualities that say so");
+            v[1].sound.clone()
+        };
+        let both = media("NAME=\"fr\",URI=\"fr.m3u8\"") + &media("NAME=\"en\",DEFAULT=YES,URI=\"en.m3u8\"");
+        assert_eq!(sound(&both).as_deref(), Some("https://cdn.example/hls/en.m3u8"), "the default language");
+        assert_eq!(sound(&media("NAME=\"en\",DEFAULT=YES")), None, "without an address it's in the video");
+        assert_eq!(sound(""), None);
     }
 
     #[test]
     fn reads_the_pieces_of_a_stream() {
         let Ok(Playlist::Media(m)) = parse(MEDIA, "https://cdn.example/hls/abc/720/index.m3u8") else { panic!("a media playlist") };
-        assert_eq!(m.segments, ["https://cdn.example/hls/abc/720/seg-0.ts", "https://cdn.example/hls/abc/720/seg-1.ts?x=1", "https://other.example/seg-2.ts"]);
-        assert_eq!(m.init, None);
+        let urls = |m: &Media| m.pieces.iter().map(|p| p.url.clone()).collect::<Vec<_>>();
+        assert_eq!(urls(&m), ["https://cdn.example/hls/abc/720/seg-0.ts", "https://cdn.example/hls/abc/720/seg-1.ts?x=1", "https://other.example/seg-2.ts"]);
+        assert!(m.pieces.iter().all(|p| p.range.is_none()));
         assert!((m.duration - 24.5).abs() < 1e-9);
         let fmp4 = MEDIA.replace("#EXT-X-TARGETDURATION:10\n", "#EXT-X-TARGETDURATION:10\n#EXT-X-MAP:URI=\"init.mp4\"\n");
         let Ok(Playlist::Media(m)) = parse(&fmp4, "https://cdn.example/v/index.m3u8") else { panic!("fMP4") };
-        assert_eq!(m.init.as_deref(), Some("https://cdn.example/v/init.mp4"));
+        assert_eq!(urls(&m)[..2], ["https://cdn.example/v/init.mp4", "https://cdn.example/v/seg-0.ts"], "the header piece in front");
+    }
+
+    #[test]
+    fn pieces_can_be_stretches_of_one_file() {
+        let list = "#EXTM3U\n#EXT-X-MAP:URI=\"all.mp4\",BYTERANGE=\"600@0\"\n#EXTINF:4,\n#EXT-X-BYTERANGE:1000@600\nall.mp4\n#EXTINF:4,\n#EXT-X-BYTERANGE:500\nall.mp4\n#EXT-X-ENDLIST\n";
+        let Ok(Playlist::Media(m)) = parse(list, "https://cdn.example/v/i.m3u8") else { panic!("byte ranges") };
+        assert_eq!(m.pieces.iter().map(|p| p.range).collect::<Vec<_>>(), [Some((0, 599)), Some((600, 1599)), Some((1600, 2099))], "one without an offset follows the one before");
+        assert!(parse(&list.replace("1000@600", "1000").replace("all.mp4\",BYTERANGE", "init.mp4\",BYTERANGE"), "https://cdn.example/v/i.m3u8").is_err(), "nothing before it");
     }
 
     #[test]
@@ -428,13 +320,9 @@ mod tests {
         let with = |tag: &str| MEDIA.replace("#EXT-X-TARGETDURATION:10\n", &format!("#EXT-X-TARGETDURATION:10\n{tag}\n"));
         assert!(parse(&with("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x01"), base).is_err(), "encrypted");
         assert!(parse(&with("#EXT-X-KEY:METHOD=NONE"), base).is_ok(), "METHOD=NONE isn't encryption");
-        assert!(parse(&with("#EXT-X-BYTERANGE:1000@0"), base).is_err(), "byte ranges");
         assert!(parse(&MEDIA.replace("#EXT-X-ENDLIST\n", ""), base).is_err(), "live");
         assert!(parse("<html>not found</html>", base).is_err());
-        let split_audio = format!("{}#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",URI=\"audio/en.m3u8\"\n", MASTER);
-        assert!(parse(&split_audio, base).is_err(), "sound in its own playlist");
-        let muxed_audio = format!("{}#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",DEFAULT=YES\n", MASTER);
-        assert!(parse(&muxed_audio, base).is_ok(), "an audio rendition without its own playlist is in the video");
+        assert!(parse("#EXTM3U\n#EXT-X-ENDLIST\n", base).is_err(), "nothing in it");
     }
 
     #[test]

@@ -19,12 +19,12 @@ function Route() {
     window.addEventListener("hashchange", f);
     return () => window.removeEventListener("hashchange", f);
   }, []);
-  const [, route, param] = hash.split("/");
+  const [, route, param, more] = hash.split("/");
   switch (route) {
     case "spare":
       return <Spare />;
     case "progress":
-      return <Progress id={Number(param)} />;
+      return <Progress id={Number(param)} finished={more === "finished"} />;
     case "capture":
       return <Capture token={param} />;
     case "video":

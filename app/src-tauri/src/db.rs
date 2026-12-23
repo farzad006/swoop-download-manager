@@ -94,6 +94,7 @@ impl Db {
             added_at: r.get("added_at")?,
             last_try_at: r.get("last_try_at")?,
             completed_at: r.get("completed_at")?,
+            hidden: false,
         })
     }
 
@@ -164,6 +165,47 @@ impl Db {
         self.conn.execute(
             "UPDATE downloads SET file_name = ?2, resumable = COALESCE(?3, resumable) WHERE id = ?1",
             params![id, file_name, resumable.map(|r| r as i64)],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_place(&self, id: i64, file_name: &str, dest_dir: &str, category: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE downloads SET file_name = ?2, dest_dir = ?3, category = ?4 WHERE id = ?1",
+            params![id, file_name, dest_dir, category],
+        )?;
+        Ok(())
+    }
+
+    /// `None` leaves a detail as it is.
+    pub fn set_details(&self, id: i64, category: Option<&str>, description: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE downloads SET category = COALESCE(?2, category), description = COALESCE(?3, description) WHERE id = ?1",
+            params![id, category, description],
+        )?;
+        Ok(())
+    }
+
+    /// A video that turned out to be a plain file.
+    pub fn to_file(&self, id: i64, url: &str, headers: &[(String, String)], file_name: &str, size: Option<u64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE downloads SET kind = ?2, url = ?3, headers = ?4, file_name = ?5, size = ?6, downloaded = 0,
+                video_format = NULL, resumable = 0 WHERE id = ?1",
+            params![id, enum_to_sql(&Kind::Http), url, serde_json::to_string(headers)?, file_name, size.map(|s| s as i64)],
+        )?;
+        Ok(())
+    }
+
+    /// Downloads added before the user decided on them (see prompt.rs).
+    pub fn undecided(&self) -> Vec<i64> {
+        let raw: rusqlite::Result<String> = self.conn.query_row("SELECT value FROM settings WHERE key = 'undecided'", [], |r| r.get(0));
+        raw.ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save_undecided(&self, ids: &[i64]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('undecided', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [serde_json::to_string(ids)?],
         )?;
         Ok(())
     }

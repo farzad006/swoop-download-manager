@@ -22,3 +22,18 @@ export function FileTile({ categoryKey, size = 40 }: { categoryKey: string; size
     </span>
   );
 }
+
+const ICON_COLORS: Record<string, string> = {
+  Video: "text-rose-500",
+  Music: "text-violet-500",
+  Documents: "text-sky-500",
+  Programs: "text-emerald-500",
+  Compressed: "text-amber-500",
+  General: "text-slate-400",
+};
+
+/** The small icon in front of a file's name. */
+export function FileIcon({ categoryKey, size = 16 }: { categoryKey: string; size?: number }) {
+  const c = category(categoryKey);
+  return <c.icon size={size} strokeWidth={2} className={`shrink-0 ${ICON_COLORS[c.key]}`} aria-hidden="true" />;
+}

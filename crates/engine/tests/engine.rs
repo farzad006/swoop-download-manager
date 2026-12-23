@@ -189,3 +189,134 @@ async fn speed_limit_is_respected() {
     assert!(t.elapsed() >= min, "took {:?}, limit implies at least {:?}", t.elapsed(), min);
     assert_file_is(&out.path.unwrap(), size, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_file_takes_one_request() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = swoop_engine::start(req(srv.url("/file/200000?name=s.bin"), dir.path()), Options::default()).wait().await.unwrap();
+    assert_file_is(&out.path.unwrap(), 200_000, 0);
+    assert_eq!(srv.requests(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_sends_the_whole_file_first_still_gets_several_connections() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 4 * 1024 * 1024;
+    let url = srv.url(&format!("/file/{size}?whole=200&rate=1000000&name=a.bin"));
+    let h = swoop_engine::start(req(url, dir.path()), Options { connections: 4, ..Default::default() });
+    let rx = h.progress.clone();
+    let out = h.wait().await.unwrap();
+    assert!(rx.borrow().resumable);
+    assert!(rx.borrow().segments.len() >= 4);
+    assert_file_is(&out.path.unwrap(), size, 0);
+    assert!(srv.bytes_served() < size + 1024 * 1024, "the first answer's data counts: served {}", srv.bytes_served());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_only_claims_to_do_ranges_still_works() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 3 * 1024 * 1024;
+    let h = swoop_engine::start(req(srv.url(&format!("/file/{size}?lies=1&name=l.bin")), dir.path()), Options::default());
+    let rx = h.progress.clone();
+    let out = h.wait().await.unwrap();
+    assert!(!rx.borrow().resumable);
+    assert_file_is(&out.path.unwrap(), size, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_allowing_few_connections_is_downloaded_with_those() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 4 * 1024 * 1024;
+    let url = srv.url(&format!("/file/{size}?max=2&rate=4000000&name=f.bin"));
+    let t = std::time::Instant::now();
+    let out = swoop_engine::start(req(url, dir.path()), Options::default()).wait().await.unwrap();
+    assert_file_is(&out.path.unwrap(), size, 0);
+    assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_hangs_is_replaced_by_an_idle_one() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 2 * 1024 * 1024;
+    let url = srv.url(&format!("/file/{size}?stall=50000&name=h.bin"));
+    let t = std::time::Instant::now();
+    let out = swoop_engine::start(req(url, dir.path()), Options { connections: 4, ..Default::default() }).wait().await.unwrap();
+    assert_file_is(&out.path.unwrap(), size, 0);
+    assert!(t.elapsed() < Duration::from_secs(6), "took {:?}", t.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_request_that_gets_stuck_does_not_hold_everything_up() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 1024 * 1024;
+    let url = srv.url(&format!("/file/{size}?late=600000&name=s.bin"));
+    let t = std::time::Instant::now();
+    let out = tokio::time::timeout(Duration::from_secs(8), swoop_engine::start(req(url, dir.path()), Options::default()).wait()).await;
+    assert_file_is(&out.expect("still waiting").unwrap().path.unwrap(), size, 0);
+    assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_is_only_slow_to_answer_gets_the_time_it_needs() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 300_000;
+    // It turns away whoever asks again meanwhile.
+    let url = srv.url(&format!("/file/{size}?late=3500&max=1&name=l.bin"));
+    let out = swoop_engine::start(req(url, dir.path()), Options { max_retries: 0, ..Default::default() }).wait().await.unwrap();
+    assert_file_is(&out.path.unwrap(), size, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_very_low_speed_limit_still_gets_there() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    // Three connections, the last waiting longer for its turn than one that has
+    // gone quiet would be given.
+    let size: u64 = 192 * 1024;
+    let opts = Options { connections: 3, min_split: 64 * 1024, limiter: std::sync::Arc::new(swoop_engine::RateLimiter::new(32 * 1024)), ..Default::default() };
+    let out = swoop_engine::start(req(srv.url(&format!("/file/{size}?name=v.bin")), dir.path()), opts).wait();
+    let out = tokio::time::timeout(Duration::from_secs(25), out).await.expect("finishes").unwrap();
+    assert_file_is(&out.path.unwrap(), size, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_request_asks_for_more_than_allowed() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let size = 3 * 1024 * 1024 + 5;
+    let opts = Options { connections: 2, max_request: Some(256 * 1024), ..Default::default() };
+    let out = swoop_engine::start(req(srv.url(&format!("/file/{size}?name=m.bin")), dir.path()), opts).wait().await.unwrap();
+    assert_file_is(&out.path.unwrap(), size, 0);
+    assert!(srv.requests() >= size / (256 * 1024), "{} requests", srv.requests());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_servers_name_decides_where_a_file_goes() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let zips = dir.path().join("Compressed");
+    let to = zips.clone();
+    let place: swoop_engine::Place =
+        std::sync::Arc::new(move |name: &str| name.ends_with(".zip").then(|| (to.clone(), format!("my {name}"))));
+    let opts = Options { place: Some(place), ..Default::default() };
+    let out = swoop_engine::start(req(srv.url("/file/5000?name=x.zip"), dir.path()), opts.clone()).wait().await.unwrap();
+    assert_eq!(out.path.unwrap(), zips.join("my x.zip"));
+    // No answer: the folder asked for.
+    let out = swoop_engine::start(req(srv.url("/file/5000?name=x.txt"), dir.path()), opts).wait().await.unwrap();
+    assert_eq!(out.path.unwrap(), dir.path().join("x.txt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_file_is_fine() {
+    let srv = spawn().await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = swoop_engine::start(req(srv.url("/file/0?name=empty.txt"), dir.path()), Options::default()).wait().await.unwrap();
+    assert_eq!(std::fs::metadata(out.path.unwrap()).unwrap().len(), 0);
+}

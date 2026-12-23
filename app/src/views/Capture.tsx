@@ -1,186 +1,164 @@
 import { useEffect, useState } from "react";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Clock, Download, Loader2, RotateCcw, TriangleAlert } from "lucide-react";
-import { api, DownloadCapture, fmtBytes, joinPath, MAIN_QUEUE, splitExt } from "../api";
+import { listen } from "@tauri-apps/api/event";
+import { Film, TriangleAlert } from "lucide-react";
+import { api, describeError, Download, DownloadCapture, fmtBytes, joinPath, MAIN_QUEUE, percent, Progress, thisWindow } from "../api";
 import { CATEGORIES, FileTile } from "../categories";
-import { Badge, Button, Field, FolderInput, TextInput } from "../components/ui";
+import { SaveAs, splitPath } from "../components/SaveAs";
+import { Button, Select, TextInput } from "../components/ui";
 
-/** Shown when a download is caught (browser, clipboard or pasted link). */
+/** Names web servers give to pages, not to files. */
+const isPage = (name: string) => /\.(html?|php|aspx?|jsp)$/i.test(name);
+
+/**
+ * "Download file info": asks where a file should go. Meanwhile it's already
+ * downloading (see prompt.rs), so what this shows is a download that's simply
+ * not in the list yet.
+ */
 export default function Capture({ token }: { token: string }) {
   const [cap, setCap] = useState<DownloadCapture | null>(null);
-  const [fileName, setFileName] = useState("");
-  const [destDir, setDestDir] = useState("");
-  const [category, setCategory] = useState("General");
-  const [size, setSize] = useState<number | null>(null);
-  const [resumable, setResumable] = useState(false);
-  const [probing, setProbing] = useState(true);
-  const [warning, setWarning] = useState<string | null>(null);
+  const [d, setD] = useState<Download | null>(null);
+  const [p, setP] = useState<Progress | null>(null);
+  // Only what the user changed; the rest may still get better (the server's own name).
+  const [path, setPath] = useState<string | null>(null);
+  const [category, setCategory] = useState<string | null>(null);
+  const [description, setDescription] = useState("");
+  const [asked, setAsked] = useState(false);
+  const [trouble, setTrouble] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const win = getCurrentWindow();
-
-  const headers = (c: DownloadCapture): [string, string][] => {
-    const h: [string, string][] = [];
-    if (c.cookies) h.push(["Cookie", c.cookies]);
-    const ref = c.referrer || c.pageUrl;
-    if (ref) h.push(["Referer", ref]);
-    if (c.userAgent) h.push(["User-Agent", c.userAgent]);
-    return h;
-  };
-
-  const place = async (name: string) => {
-    const p = await api.placement(name);
-    setCategory(p.category);
-    setDestDir(p.destDir);
-  };
+  const win = thisWindow();
 
   useEffect(() => {
-    (async () => {
-      try {
-        const p = await api.pending(token);
-        if (p.type !== "download") throw new Error("Unexpected request");
+    let id = 0;
+    const un = [
+      listen<Progress>("progress", (e) => e.payload.id === id && setP(e.payload)),
+      listen<Download>("download-updated", (e) => {
+        if (e.payload.id !== id) return;
+        setD(e.payload);
+        setAsked(true);
+      }),
+    ];
+    Promise.all(un)
+      .then(() => api.pending(token))
+      .then(async (p) => {
+        if (p.type !== "download" || !p.downloadId) throw new Error("This request has expired.");
+        id = p.downloadId;
+        const d = await api.get(id);
         setCap(p);
-        if (p.fileName) {
-          setFileName(p.fileName);
-          await place(p.fileName);
-        }
-        if (p.fileSize) setSize(p.fileSize);
-        try {
-          const r = await api.probe(p.url, headers(p));
-          if (!p.fileName) {
-            setFileName(r.fileName);
-            setCategory(r.category);
-            setDestDir(r.destDir);
-          }
-          setSize(r.size ?? p.fileSize ?? null);
-          setResumable(r.resumable);
-        } catch {
-          setWarning("Couldn't reach the website to check the file. You can still try downloading it.");
-          if (!p.fileName) {
-            const guess = decodeURIComponent(new URL(p.url).pathname.split("/").pop() || "download");
-            setFileName(guess);
-            await place(guess);
-          }
-        }
-      } catch (e) {
-        setWarning(String(e));
-      } finally {
-        setProbing(false);
-      }
-    })();
+        setD((newer) => newer ?? d);
+      })
+      .catch((e) => setTrouble(String(e)));
+    // A server that says nothing about the size has nothing more to say.
+    const t = window.setTimeout(() => setAsked(true), 6000);
+    return () => {
+      window.clearTimeout(t);
+      un.forEach((x) => x.then((f) => f()));
+    };
   }, [token]);
 
-  const close = async () => {
+  const cancel = async () => {
     await api.closePending(token);
     await win.close();
   };
 
-  const submit = async (start: boolean) => {
-    if (!cap) return;
+  const shown = path ?? (d ? joinPath(d.destDir, d.fileName) : "");
+  const kind = category ?? d?.category ?? "General";
+  const [dir, name] = splitPath(shown);
+
+  const answer = async (start: boolean) => {
+    if (!d || !name) return;
     setBusy(true);
+    setTrouble(null);
     try {
-      await api.add(
-        {
-          url: cap.url,
-          pageUrl: cap.pageUrl ?? cap.referrer ?? null,
-          fileName,
-          destDir,
-          category,
-          size,
-          headers: headers(cap),
-          kind: "http",
-          queueId: start ? null : MAIN_QUEUE,
-          resumable,
-        },
+      const goesOn = await api.decide(token, {
+        ...(path != null && { fileName: name, destDir: dir }),
+        ...(category && { category }),
+        ...(description.trim() && { description: description.trim() }),
         start,
-      );
-      await close();
+        queueId: start ? null : MAIN_QUEUE,
+      });
+      // This window goes on as the download's own.
+      if (goesOn != null) window.location.hash = `#/progress/${goesOn}`;
+      else await win.close();
     } catch (e) {
-      setWarning(String(e));
+      setTrouble(String(e));
       setBusy(false);
     }
   };
 
-  const changeCategory = async (cat: string) => {
+  const choose = async (cat: string) => {
     setCategory(cat);
     const s = await api.settings();
-    setDestDir(s.useCategoryFolders && cat !== "General" ? joinPath(s.downloadRoot, cat) : s.downloadRoot);
+    setPath(joinPath(s.useCategoryFolders && cat !== "General" ? joinPath(s.downloadRoot, cat) : s.downloadRoot, name || "download"));
   };
 
-  const [, ext] = splitExt(fileName);
-  let host = "";
-  try {
-    host = cap ? new URL(cap.url).hostname : "";
-  } catch {
-    /* ignore */
-  }
+  const live = d?.status === "downloading" ? p : null;
+  const size = live?.total ?? d?.size ?? cap?.fileSize ?? null;
+  const pc = d?.status === "completed" ? 100 : percent(live?.downloaded ?? d?.downloaded ?? 0, size);
+  const state =
+    d?.status === "completed"
+      ? "Already here"
+      : live && live.downloaded > 0
+        ? pc != null
+          ? `${pc.toFixed(0)}% is already here`
+          : `${fmtBytes(live.downloaded)} is already here`
+        : !d || (!asked && size == null)
+          ? "Checking…"
+          : "";
+  const page = !!cap && !!d && isPage(d.fileName) && d.status !== "failed";
+  const problem = trouble ?? (d?.status === "failed" ? describeError(d.error).text : null);
 
+  const label = "text-right text-muted";
   return (
-    <div className="h-full flex flex-col bg-surface" onKeyDown={(e) => e.key === "Escape" && close()}>
-      <div className="flex items-center gap-4 px-6 pt-5 pb-4">
-        <FileTile categoryKey={category} size={48} />
-        <div className="flex-1 min-w-0">
-          <div className="text-[15.5px] font-semibold truncate font-[family-name:var(--font-display)]" title={fileName}>
-            {probing && !fileName ? "Getting file details…" : fileName || "Download"}
-          </div>
-          <div className="flex items-center gap-2 mt-1 text-[12.5px] text-muted">
-            {probing ? (
-              <span className="flex items-center gap-1.5"><Loader2 size={13} className="animate-spin" /> Checking the file…</span>
-            ) : (
-              <>
-                <span className="font-medium text-fg">{size != null ? fmtBytes(size) : "Size unknown"}</span>
-                {host && <span className="truncate">from {host}</span>}
-                {resumable ? <Badge tone="ok" icon={RotateCcw}>Can pause & resume</Badge> : <Badge tone="warn">Can't resume</Badge>}
-              </>
-            )}
-          </div>
-        </div>
+    <form
+      className="h-full flex flex-col bg-bg"
+      onKeyDown={(e) => e.key === "Escape" && cancel()}
+      onSubmit={(e) => {
+        e.preventDefault();
+        answer(true);
+      }}
+    >
+      <div className="h-[3px] shrink-0 bg-seg-empty">
+        <div className="h-full bg-seg-done" style={{ width: `${pc ?? 0}%` }} />
       </div>
-
-      <div className="flex-1 overflow-auto px-6 space-y-4">
-        <Field label="File name">
-          <TextInput className="w-full" value={fileName} onChange={(e) => setFileName(e.target.value)} aria-label="File name" />
-        </Field>
-        <Field label="Save to">
-          <FolderInput value={destDir} onChange={setDestDir} />
-        </Field>
-        <div>
-          <span className="block text-[12.5px] font-medium text-muted mb-1.5">Type</span>
-          <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="File type">
+      <div className="flex-1 min-h-0 flex gap-4 px-4 pt-4">
+        <div className="flex-1 min-w-0 grid grid-cols-[76px_1fr] gap-x-2.5 gap-y-2.5 items-center content-start">
+          <span className={label}>URL</span>
+          <TextInput readOnly value={cap?.url ?? ""} aria-label="URL" title={cap?.url} className="w-full min-w-0 text-muted" tabIndex={-1} onFocus={(e) => e.target.select()} />
+          <span className={label}>Category</span>
+          <Select value={kind} onChange={(e) => choose(e.target.value)} aria-label="Category" className="w-[180px]">
             {CATEGORIES.map((c) => (
-              <button
-                key={c.key}
-                role="radio"
-                aria-checked={category === c.key}
-                onClick={() => changeCategory(c.key)}
-                className={`h-8 px-3 rounded-full border text-[12.5px] flex items-center gap-1.5 cursor-pointer transition-colors ${
-                  category === c.key ? "border-accent bg-accent-soft text-accent font-medium" : "border-line hover:bg-hover"
-                }`}
-              >
-                <c.icon size={14} /> {c.label}
-              </button>
+              <option key={c.key} value={c.key}>{c.label}</option>
             ))}
-          </div>
+          </Select>
+          <span className={label}>Save as</span>
+          <SaveAs value={shown} onChange={setPath} disabled={!d} />
+          <span className={label}>Description</span>
+          <TextInput value={description} onChange={(e) => setDescription(e.target.value)} aria-label="Description" className="w-full min-w-0" />
         </div>
-        {warning && (
-          <div className="flex gap-2 items-start p-3 rounded-lg bg-warn-soft text-[12.5px]">
-            <TriangleAlert size={15} className="text-warn shrink-0 mt-0.5" />
-            <span>{warning}</span>
-          </div>
-        )}
-        {ext === "" && !probing && <div className="text-[12px] text-faint">Tip: add a file extension (like .zip) so Windows knows how to open it.</div>}
+        <div className="w-[96px] shrink-0 flex flex-col items-center text-center pt-1">
+          <FileTile categoryKey={kind} size={52} />
+          <div className="font-semibold mt-2 tabular-nums">{fmtBytes(size) || (asked ? "Size unknown" : "")}</div>
+          <div className="text-[12px] text-muted leading-snug mt-0.5">{state}</div>
+        </div>
       </div>
 
-      <div className="flex items-center gap-2 px-6 py-4 border-t border-line bg-surface-2 mt-3">
-        <Button variant="ghost" onClick={close}>Cancel</Button>
-        <div className="ml-auto flex gap-2">
-          <Button icon={Clock} onClick={() => submit(false)} disabled={!cap || !fileName || busy} title="Adds it to the queue to download later">
-            Later
-          </Button>
-          <Button variant="primary" icon={Download} autoFocus onClick={() => submit(true)} disabled={!cap || !fileName || busy}>
-            Download now
-          </Button>
-        </div>
+      <div className="px-4 min-h-[44px] flex items-center">
+        {problem ? (
+          <span className="flex items-center gap-2 text-danger">
+            <TriangleAlert size={15} className="shrink-0" /> {problem}
+          </span>
+        ) : page ? (
+          <span className="flex items-center gap-2">
+            This is a web page, not a file.
+            <Button type="button" size="sm" icon={Film} onClick={() => api.findVideos(cap.url).then(cancel, (e) => setTrouble(String(e)))}>Look for videos on it</Button>
+          </span>
+        ) : null}
       </div>
-    </div>
+      <div className="flex items-center gap-2 px-4 py-3 border-t border-line-strong bg-surface-2">
+        <Button type="button" onClick={() => answer(false)} disabled={!d || !name || busy} title="Puts it in the queue instead of downloading it now">Download Later</Button>
+        <Button type="submit" variant="primary" autoFocus className="ml-auto min-w-[130px]" disabled={!d || !name || busy}>Start Download</Button>
+        <Button type="button" className="w-[84px]" onClick={cancel}>Cancel</Button>
+      </div>
+    </form>
   );
 }

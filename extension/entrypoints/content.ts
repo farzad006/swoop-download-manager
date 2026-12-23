@@ -1,133 +1,374 @@
 import { browser } from "wxt/browser";
+import type { NativeReply, VideoState } from "@/utils/bridge";
+import { clickHint, fileItems, qualityItems } from "@/utils/format";
+import { answerMessages } from "@/utils/native";
+import { linkedPage, saysVideo, tidyAddress, videoPageOf } from "@/utils/pages";
+import { Panel, type PanelList } from "@/utils/panel";
+import { DEFAULT_CONFIG, type AppConfig, type MediaHit } from "@/utils/rules";
 
+/** Smaller players are adverts and previews. */
 const MIN_W = 240;
 const MIN_H = 135;
+/** Swoop remembers what it looked up for an hour. */
+const ASK_AGAIN = 50 * 60_000;
+/** How long a video in a feed has to hold the attention before it's looked up. */
+const FEED_WAIT = 1500;
 
 export default defineContentScript({
   matches: ["<all_urls>"],
   allFrames: true,
   matchAboutBlank: true,
-  runAt: "document_idle",
+  runAt: "document_end",
 
   async main(ctx) {
-    // Alt+click lets the browser keep a download, like IDM.
-    document.addEventListener(
-      "click",
-      (e) => {
-        if (e.altKey && (e.target as Element)?.closest?.("a[href]")) browser.runtime.sendMessage({ type: "bypass" });
-      },
-      true,
-    );
+    // Pages open since before an update still have the old copy of this script.
+    const shared = window as { __swoopStop?: () => void };
+    shared.__swoopStop?.();
+    const off = new AbortController();
+    const { signal } = off;
+    const stop = () => off.abort();
+    shared.__swoopStop = stop;
+    ctx.onInvalidated(stop);
 
-    if (window === window.top) {
-      browser.runtime.onMessage.addListener((msg: any) => {
-        if (msg?.type !== "collect-links") return;
-        return Promise.resolve(collectLinks(msg.selectionOnly));
-      });
+    const tell = (msg: object): Promise<any> => {
+      try {
+        return browser.runtime.sendMessage(msg).catch((e: Error) => ({ ok: false, error: e.message }));
+      } catch {
+        return Promise.resolve({ ok: false, error: "Swoop was updated. Reload this page, then try again." });
+      }
+    };
+
+    // Alt+click lets the browser keep a download, like IDM.
+    addEventListener("click", (e) => e.altKey && (e.composedPath()[0] as Element)?.closest?.("a[href]") && tell({ type: "bypass" }), { capture: true, signal });
+
+    const { config, quietSites } = await browser.storage.local.get(["config", "quietSites"]);
+    let cfg: AppConfig = { ...DEFAULT_CONFIG, ...(config as object) };
+    let quiet = isQuiet(quietSites);
+    const onSettings = (changed: Record<string, { newValue?: unknown }>) => {
+      if (changed.config) cfg = { ...DEFAULT_CONFIG, ...(changed.config.newValue as object) };
+      if (changed.quietSites) quiet = isQuiet(changed.quietSites.newValue);
+      if (changed.config || changed.quietSites) refresh();
+    };
+    browser.storage.local.onChanged.addListener(onSettings);
+
+    // ---- the players on the page ----
+    const light = document.getElementsByTagName("video");
+    const roots = new Set<ShadowRoot>();
+    const players = () => [...light, ...[...roots].flatMap((r) => (r.host.isConnected ? [...r.querySelectorAll("video")] : []))];
+
+    /** Where a video is, or is going to be: YouTube keeps it above its player, which cuts it off, until a moment after it starts. */
+    function boxOf(v: HTMLVideoElement): DOMRect {
+      const own = v.getBoundingClientRect();
+      for (let e = v.parentElement, i = 0; e && i < 4; e = e.parentElement, i++) {
+        const box = e.getBoundingClientRect();
+        if (box.width < MIN_W || box.height < MIN_H) continue;
+        const apart = box.bottom <= own.top || box.top >= own.bottom || box.right <= own.left || box.left >= own.right;
+        // Others let theirs float in a corner while the page is scrolled: that one is where it looks to be.
+        return apart && getComputedStyle(e).overflow !== "visible" && getComputedStyle(v).position !== "fixed" ? box : own;
+      }
+      return own;
+    }
+    const fits = (v: HTMLVideoElement) => {
+      const r = boxOf(v);
+      return v.isConnected && !document.fullscreenElement && r.width >= MIN_W && r.height >= MIN_H && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+    };
+    const area = (v: HTMLVideoElement) => v.clientWidth * v.clientHeight;
+    const isMain = (v: HTMLVideoElement) => players().every((p) => area(p) <= area(v));
+
+    /** This frame's address; a frame without one goes by the page it's written in. */
+    const here = () => (/^https?:/.test(location.href) ? location.href : document.baseURI);
+
+    // Finding out takes a look around the player, and the pointer asks on every move.
+    const addresses = new WeakMap<HTMLVideoElement, { url: string; here: string; at: number }>();
+    function addressOf(v: HTMLVideoElement): string {
+      const known = addresses.get(v);
+      if (known && known.here === here() && Date.now() - known.at < 1000) return known.url;
+      const page = videoPageOf(here());
+      const url = page && isMain(v) ? page : (linkedPage(v) ?? tidyAddress(here()));
+      addresses.set(v, { url, here: here(), at: Date.now() });
+      return url;
     }
 
-    const cfg = await browser.runtime.sendMessage({ type: "get-config" }).catch(() => null);
-    if (cfg && cfg.videoPanel === false) return;
+    // ---- what Swoop knows about them ----
+    const states = new Map<string, VideoState>();
+    const asked = new Map<string, number>();
+    /** Pages whose player had the browser decrypt the video. */
+    const guarded = new Set<string>();
+    let files: MediaHit[] = [];
 
-    const panel = createPanel();
+    const about = (url: string, v: HTMLVideoElement | null) => ({
+      pageUrl: url,
+      title: document.title,
+      src: v && /^https?:/.test(v.currentSrc) ? v.currentSrc : undefined,
+      protected: guarded.has(url),
+    });
+
+    /** Has Swoop look the video up, so that everything about it is known by the time of a click. */
+    async function ask(url: string, v: HTMLVideoElement | null, wanted = false) {
+      const again = Date.now() - (asked.get(url) ?? 0) > ASK_AGAIN;
+      if (wanted ? ["ready", "looking"].includes(states.get(url)?.state ?? "") : !again || !cfg.videoPrefetch) return;
+      asked.set(url, Date.now());
+      const r: NativeReply & Partial<VideoState> = await tell({ type: "video-prefetch", ...about(url, v), wanted, feed: url !== tidyAddress(here()) });
+      // Swoop isn't running or has enough to do: not before a few seconds.
+      if (!r?.ok || r.state === "busy" || r.state === "off") asked.set(url, Date.now() - ASK_AGAIN + 5000);
+      if (r?.ok && r.state) learn(r as VideoState);
+      else if (wanted) panel?.say(r?.error ?? "Swoop didn't answer.", true);
+    }
+
+    function learn(s: VideoState) {
+      states.set(s.pageUrl, s);
+      if (s.pageUrl === address) refresh();
+    }
+
+    // ---- the button ----
+    let panel: Panel | null = null;
     let current: HTMLVideoElement | null = null;
-    let hideTimer = 0;
+    let address = "";
+    let over = false;
+    let timer = 0;
+    const closed = new Set<string>();
 
-    const eligible = (v: HTMLVideoElement) => {
-      const r = v.getBoundingClientRect();
-      return r.width >= MIN_W && r.height >= MIN_H && r.bottom > 0 && r.top < innerHeight && !document.fullscreenElement;
-    };
-
-    const place = () => {
-      if (!current || !current.isConnected || !eligible(current)) {
-        panel.hide();
-        return;
+    /** Turns to a video: the button goes there for `ms`, or as long as the pointer moves over it. */
+    function activate(v: HTMLVideoElement, ms = 3000) {
+      const url = addressOf(v);
+      if (v !== current || url !== address) {
+        if (url !== address) files = [];
+        [current, address] = [v, url];
+        panel?.toggle(false);
+        if (url === tidyAddress(here())) ask(url, v);
+        else setTimeout(() => current === v && address === url && fits(v) && ask(url, v), FEED_WAIT);
+        refresh();
+      } else {
+        ask(url, v);
       }
-      const r = current.getBoundingClientRect();
-      panel.show(Math.max(4, r.right - panel.width - 10), Math.max(4, r.top + 10));
-    };
-
-    // As soon as a real video shows on the page, ask Swoop to look it up so a
-    // click opens the quality list instantly (yt-dlp needs several seconds).
-    // Once per page address: YouTube keeps the same <video> while you move
-    // between videos. The background page limits it further.
-    let prefetchedUrl = "";
-    let prefetchTimer = 0;
-    const prefetch = (v: HTMLVideoElement) => {
-      if (prefetchedUrl === location.href || prefetchTimer) return;
-      prefetchTimer = window.setTimeout(() => {
-        prefetchTimer = 0;
-        if (!v.isConnected || !eligible(v) || prefetchedUrl === location.href) return;
-        prefetchedUrl = location.href;
-        const src = v.currentSrc && !v.currentSrc.startsWith("blob:") ? v.currentSrc : undefined;
-        browser.runtime.sendMessage({ type: "video-prefetch", pageUrl: location.href, title: document.title, src }).catch(() => {});
-      }, 300);
-    };
-
-    const activate = (v: HTMLVideoElement) => {
-      clearTimeout(hideTimer);
-      hideTimer = 0;
-      current = v;
       place();
-      prefetch(v);
-    };
+      clearTimeout(timer);
+      timer = window.setTimeout(rest, ms);
+    }
 
-    const attach = (v: HTMLVideoElement) => {
-      if ((v as any).__swoop) return;
-      (v as any).__swoop = true;
-      v.addEventListener("playing", () => activate(v));
-      v.addEventListener("loadedmetadata", () => eligible(v) && prefetch(v));
-      if (!v.paused && eligible(v)) activate(v);
-      else if (eligible(v)) prefetch(v);
-    };
+    const shown = () => cfg.videoPanel && !quiet && !closed.has(address) && states.get(address)?.state !== "locked";
+    /** Somebody is about to click on it. */
+    const inUse = () => !!panel?.visible && (panel.hovered || panel.open);
+
+    /** `along`: the page was scrolled, so it has to go along with its video. */
+    function place(along = false) {
+      // A page that still builds itself mustn't pull it away from under the pointer.
+      if (panel?.visible && panel.hovered && !along) return;
+      if (!current || !shown() || !fits(current)) return panel?.hide();
+      const r = boxOf(current);
+      panel ??= new Panel({ get, pick, opened, close });
+      if (!panel.visible) refresh();
+      panel.show(Math.max(4, r.top + 8), Math.max(4, document.documentElement.clientWidth - r.right + 8));
+      keeping ||= window.setInterval(keepUp, 250);
+    }
+
+    /** Players move and grow without a word, above all while the page loads. */
+    let keeping = 0;
+    function keepUp() {
+      if (panel?.visible) return place();
+      clearInterval(keeping);
+      keeping = 0;
+    }
+
+    /** Out of the picture, unless it's in use. */
+    function rest() {
+      if (!panel?.visible) return;
+      if (panel.hovered || panel.open || panel.talking || (over && current?.paused)) timer = window.setTimeout(rest, 1500);
+      else panel.hide();
+    }
+
+    function list(): PanelList {
+      const s = states.get(address);
+      if (s?.state === "ready") return { items: qualityItems(s.choices ?? []) };
+      const items = fileItems(files);
+      if (s?.state !== "failed") return { items, note: "Finding the qualities…" };
+      return { items, note: items.length ? undefined : "Swoop can't read this video. More options may still find a file." };
+    }
+
+    function refresh() {
+      if (!panel) return;
+      const s = states.get(address);
+      panel.describe(s?.state === "ready" ? clickHint(s.choices ?? [], cfg) : "");
+      panel.fill(list());
+      if (!shown()) panel.hide();
+    }
+
+    async function opened() {
+      refresh();
+      const url = address;
+      ask(url, current, true);
+      const found = await tell({ type: "page-files" });
+      if (Array.isArray(found) && url === address) {
+        files = found;
+        refresh();
+      }
+    }
+
+    function get() {
+      if (cfg.videoClickAction === "ask") panel?.toggle();
+      else send({ type: "video-click", ...about(address, current) });
+    }
+
+    function pick(id: string) {
+      if (id.startsWith("file:")) send({ type: "file-click", url: id.slice(5), pageUrl: address, title: document.title });
+      else send({ type: "video-click", ...about(address, current), choice: id === "more" ? "ask" : id });
+    }
+
+    async function send(msg: object) {
+      const p = panel;
+      p?.toggle(false);
+      p?.busy(true);
+      const slow = setTimeout(() => p?.say("Starting Swoop…"), 700);
+      const r: NativeReply = await tell(msg);
+      clearTimeout(slow);
+      p?.busy(false);
+      p?.say(r?.ok ? "Swoop has it" : (r?.error ?? "Swoop didn't answer."), !r?.ok);
+    }
+
+    function close() {
+      closed.add(address);
+      panel?.hide();
+    }
+
+    // ---- what happens on the page ----
+    const video = (e: Event) => (e.target instanceof HTMLVideoElement && fits(e.target) ? e.target : null);
+    function watch(root: Document | ShadowRoot) {
+      const on = (type: string, f: (v: HTMLVideoElement) => void) => root.addEventListener(type, (e) => video(e) && f(video(e)!), { capture: true, signal });
+      on("playing", (v) => (v === current || !inUse()) && activate(v, 5000));
+      on("loadedmetadata", (v) => isMain(v) && addressOf(v) === tidyAddress(here()) && ask(addressOf(v), v));
+      root.addEventListener(
+        "encrypted",
+        (e) => {
+          if (!(e.target instanceof HTMLVideoElement)) return;
+          const url = addressOf(e.target);
+          guarded.add(url);
+          // It couldn't be read, and this is why.
+          if (states.get(url)?.state === "failed") ask(url, e.target, true);
+        },
+        { capture: true, signal },
+      );
+    }
+
+    /** Players inside web components are out of sight for the page's own events. */
+    function lookInside(root: Document | ShadowRoot) {
+      for (const el of root.querySelectorAll("*")) {
+        const inner: ShadowRoot | null | undefined = el.shadowRoot ?? (el.localName.includes("-") && el instanceof HTMLElement ? closedRoot(el) : null);
+        if (!inner) continue;
+        if (!roots.has(inner)) {
+          roots.add(inner);
+          watch(inner);
+        }
+        lookInside(inner);
+      }
+    }
 
     // Players and browsers (Opera's pop-out button, YouTube's controls) lay
-    // elements over the <video>, so hover is hit-tested against its rectangle
-    // instead of relying on mouseenter reaching the element.
+    // things over the video, so what's under the pointer goes by its place.
     let frame = 0;
-    const onPointer = (e: MouseEvent) => {
-      if (frame) return;
-      frame = requestAnimationFrame(() => {
-        frame = 0;
-        const under = [...document.querySelectorAll("video")].find((v) => {
-          const r = v.getBoundingClientRect();
-          return eligible(v as HTMLVideoElement) && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
-        }) as HTMLVideoElement | undefined;
-        if (under) activate(under);
-        else if (current && !panel.hovered() && !hideTimer) {
-          hideTimer = window.setTimeout(() => {
-            hideTimer = 0;
-            if (!panel.hovered()) panel.hide();
-          }, 2500);
-        }
+    let pointer = { x: 0, y: 0 };
+    const at = (p: { x: number; y: number }) =>
+      players().find((v) => {
+        const r = boxOf(v);
+        return p.x >= r.left && p.x <= r.right && p.y >= r.top && p.y <= r.bottom && fits(v);
       });
+    addEventListener(
+      "mousemove",
+      (e) => {
+        pointer = { x: e.clientX, y: e.clientY };
+        frame ||= requestAnimationFrame(() => {
+          frame = 0;
+          const under = panel?.hovered ? null : at(pointer);
+          over = !!under;
+          if (under) activate(under);
+        });
+      },
+      { passive: true, capture: true, signal },
+    );
+    let clicked = pointer;
+    addEventListener("contextmenu", (e) => (clicked = { x: e.clientX, y: e.clientY }), { capture: true, signal });
+    const follow = () => panel?.visible && place(true);
+    addEventListener("scroll", follow, { passive: true, capture: true, signal });
+    addEventListener("resize", follow, { signal });
+    document.addEventListener("fullscreenchange", follow, { signal });
+
+    /** Looks at the page itself: some say that they show a video before their player is there. */
+    function lookAround() {
+      const main = players().find((v) => fits(v) && isMain(v));
+      const page = tidyAddress(here());
+      if (main && addressOf(main) === page) ask(page, main);
+      else if (window === top && (videoPageOf(here()) || saysVideo(document))) ask(page, null);
+    }
+
+    // Many sites change the address without loading a page.
+    let last = location.href;
+    const moved = () => {
+      if (location.href === last) return;
+      last = location.href;
+      current = null;
+      panel?.hide();
+      files = [];
+      lookAround();
     };
-    document.addEventListener("mousemove", onPointer, { passive: true, capture: true });
+    (window as { navigation?: EventTarget }).navigation?.addEventListener("currententrychange", () => setTimeout(moved), { signal });
+    const clock = setInterval(moved, 1000);
 
-    const scan = () => document.querySelectorAll("video").forEach((v) => attach(v as HTMLVideoElement));
-    scan();
-    const mo = new MutationObserver(() => scan());
-    mo.observe(document.documentElement, { childList: true, subtree: true });
-    ctx.onInvalidated(() => {
-      mo.disconnect();
-      document.removeEventListener("mousemove", onPointer, { capture: true });
-      panel.remove();
+    let scan = 0;
+    const observer = new MutationObserver(() => {
+      scan ||= window.setTimeout(() => {
+        scan = 0;
+        lookInside(document);
+      }, 2000);
     });
-    addEventListener("scroll", place, { passive: true, capture: true });
-    addEventListener("resize", place);
-    document.addEventListener("fullscreenchange", place);
 
-    panel.onClick(async () => {
-      panel.busy(true);
-      const src = current?.currentSrc && !current.currentSrc.startsWith("blob:") ? current.currentSrc : undefined;
-      const reply: any = await browser.runtime
-        .sendMessage({ type: "video-click", pageUrl: location.href, title: document.title, src })
-        .catch((e: Error) => ({ ok: false, error: e.message }));
-      panel.busy(false);
-      if (reply && reply.ok === false) panel.flash("Swoop isn't running or isn't installed");
+    const silence = answerMessages((msg) => {
+      switch (msg?.type) {
+        case "collect-links":
+          return window === top ? collectLinks(msg.selectionOnly) : undefined;
+        case "video-state":
+          learn(msg.state);
+          return;
+        case "swoop-up":
+          // What was asked while it wasn't running.
+          if (!document.hidden) lookAround();
+          return;
+        case "video-at-click": {
+          const v = at(clicked);
+          return v ? about(addressOf(v), v) : null;
+        }
+      }
     });
+
+    signal.addEventListener("abort", () => {
+      observer.disconnect();
+      clearInterval(clock);
+      clearInterval(keeping);
+      clearTimeout(timer);
+      clearTimeout(scan);
+      cancelAnimationFrame(frame);
+      panel?.remove();
+      try {
+        silence();
+        browser.storage.local.onChanged.removeListener(onSettings);
+      } catch {
+        /* the extension this belonged to is gone */
+      }
+    });
+
+    watch(document);
+    lookInside(document);
+    observer.observe(document, { childList: true, subtree: true });
+    lookAround();
+    const playing = players().find((v) => !v.paused && fits(v));
+    if (playing) activate(playing, 5000);
   },
 });
+
+const isQuiet = (sites: unknown) => Array.isArray(sites) && sites.includes(location.hostname);
+
+/** The browsers let extensions into closed shadow roots too, each in its own way. */
+function closedRoot(el: HTMLElement): ShadowRoot | null | undefined {
+  return browser.dom?.openOrClosedShadowRoot?.(el) ?? (el as { openOrClosedShadowRoot?: ShadowRoot }).openOrClosedShadowRoot;
+}
 
 function collectLinks(selectionOnly: boolean): { url: string; text: string }[] {
   let anchors = [...document.querySelectorAll<HTMLAnchorElement>("a[href]")];
@@ -139,70 +380,4 @@ function collectLinks(selectionOnly: boolean): { url: string; text: string }[] {
   return anchors
     .filter((a) => /^https?:/i.test(a.href))
     .map((a) => ({ url: a.href, text: (a.textContent ?? "").trim().slice(0, 200) }));
-}
-
-/** The floating button, isolated from page styles in a closed shadow root. */
-function createPanel() {
-  const host = document.createElement("swoop-panel");
-  host.style.cssText = "all: initial; position: fixed; z-index: 2147483647; top: 0; left: 0; display: none;";
-  const root = host.attachShadow({ mode: "closed" });
-  root.innerHTML = `
-    <style>
-      button {
-        all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 6px;
-        height: 30px; padding: 0 12px 0 9px; border-radius: 8px; cursor: pointer;
-        font: 600 12px/1 "Segoe UI", system-ui, sans-serif; color: #fff;
-        background: rgba(37,99,235,.95); box-shadow: 0 2px 10px rgba(0,0,0,.35);
-        transition: background .15s;
-      }
-      button:hover { background: #1d4fd8; }
-      button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
-      button[disabled] { opacity: .7; cursor: progress; }
-      svg { width: 16px; height: 16px; flex: none; }
-      .msg { margin-top: 4px; padding: 4px 8px; border-radius: 4px; background: #c42b1c; color: #fff; font: 12px "Segoe UI", sans-serif; display: none; }
-    </style>
-    <button type="button" aria-label="Download this video with Swoop">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/>
-      </svg>
-      <span>Download this video</span>
-    </button>
-    <div class="msg" role="status"></div>`;
-  (document.body ?? document.documentElement).appendChild(host);
-  const btn = root.querySelector("button")!;
-  const msg = root.querySelector<HTMLDivElement>(".msg")!;
-  let hovered = false;
-  host.addEventListener("mouseenter", () => (hovered = true));
-  host.addEventListener("mouseleave", () => {
-    hovered = false;
-  });
-  return {
-    get width() {
-      return btn.getBoundingClientRect().width || 170;
-    },
-    show(x: number, y: number) {
-      host.style.display = "block";
-      host.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
-    },
-    hide() {
-      host.style.display = "none";
-    },
-    hovered: () => hovered,
-    remove: () => host.remove(),
-    onClick(f: () => void) {
-      btn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        f();
-      });
-    },
-    busy(on: boolean) {
-      btn.toggleAttribute("disabled", on);
-    },
-    flash(text: string) {
-      msg.textContent = text;
-      msg.style.display = "block";
-      setTimeout(() => (msg.style.display = "none"), 4000);
-    },
-  };
 }

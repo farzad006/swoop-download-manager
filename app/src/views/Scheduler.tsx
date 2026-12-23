@@ -53,7 +53,7 @@ export function SchedulerDialog({ queues, onChanged, onClose }: { queues: Queue[
 
   return (
     <Modal
-      title="Queues and schedule"
+      title="Scheduler"
       subtitle="Download several files in turn, or at night when nobody needs the internet."
       icon={CalendarClock}
       width={760}
@@ -124,7 +124,7 @@ export function SchedulerDialog({ queues, onChanged, onClose }: { queues: Queue[
                   ))}
                 </Select>
               </SettingRow>
-              <SettingRow title="Start automatically" description="Swoop must be running (it can start with Windows).">
+              <SettingRow title="Start automatically" description="Swoop must be running (Options has a switch to start it with Windows).">
                 <div className="flex items-center gap-2">
                   {sched.startTime && <TextInput type="time" value={sched.startTime} onChange={(e) => setSched({ startTime: e.target.value })} aria-label="Start time" />}
                   <Switch label="Start automatically" checked={!!sched.startTime} onChange={(v) => setSched({ startTime: v ? "02:00" : null })} />
@@ -169,7 +169,7 @@ export function SchedulerDialog({ queues, onChanged, onClose }: { queues: Queue[
                 </Select>
               </SettingRow>
             </div>
-            <p className="text-[12px] text-faint mt-2">Add files with “Later”, or right-click a download and choose “Download later”.</p>
+            <p className="text-[12px] text-faint mt-2">Files get here with “Download Later”, or with a right click on a download and “Add to queue”.</p>
           </div>
         )}
       </div>

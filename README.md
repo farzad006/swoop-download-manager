@@ -23,8 +23,9 @@ Free and open source, by Ali Studio.
 - **Faster downloads**: each file is split across up to 32 connections, and connections that finish early help the slower ones.
 - **Never start over**: pause any time. Downloads resume even after a crash or a restart, and Swoop notices if the file changed on the server.
 - **Works with your browser**: Chrome, Edge, Opera, Brave and Firefox. Clicking a download sends it to Swoop (hold **Alt** to keep it in the browser).
-- **Save web videos**: a *Download this video* button appears on videos. Pick Full HD, 4K, or just the audio as MP3.
-- **Easy to use**: paste a link, press **Ctrl+V**, or drag a link in. Clear status like "about 2 min left", and errors that tell you what to do.
+- **Save web videos**: Swoop finds a page's videos while the page loads, so the *Download this video* button lists every quality, with its size, the moment you click it. Pick 4K, Full HD, or just the audio as MP3.
+- **No waiting**: windows open at once, and a file is already downloading while *Download file info* asks where to put it.
+- **Familiar**: categories on the left, a sortable list, a toolbar, and a window for each download that shows every connection. Paste a link, press **Ctrl+V**, or drag a link in; errors tell you what to do.
 - **Queues and schedule**: download overnight, then let the PC sleep or shut down.
 - **Tidy folders**: videos, music, documents, programs and archives each get their own folder.
 - **Light and dark mode**, following Windows.
@@ -42,7 +43,7 @@ Free and open source, by Ali Studio.
 3. Tick the browsers you use on the **Which browsers do you use?** page.
 4. Swoop opens with a short **welcome tour** that helps you choose a download folder and connect your browsers (about 20 seconds each).
 
-**For web videos** (YouTube, Instagram, X, Vimeo and [many more](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)), Swoop uses two free tools you install once:
+**For web videos** (YouTube, Instagram, X, Vimeo and [many more](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md)), Swoop uses free tools you install once:
 
 ```powershell
 winget install yt-dlp.yt-dlp
@@ -50,7 +51,7 @@ winget install Gyan.FFmpeg
 winget install DenoLand.Deno
 ```
 
-Deno lets yt-dlp solve YouTube's player challenge; without it some YouTube videos show only thumbnails. Settings → Videos shows whether the tools were found. Normal file downloads work without them.
+Deno is only needed for YouTube videos that want you signed in. **Options → Videos** shows whether the tools were found. Normal file downloads work without them.
 
 ## Screenshots
 
@@ -59,7 +60,7 @@ Deno lets yt-dlp solve YouTube's player challenge; without it some YouTube video
 | <img src="docs/screenshots/welcome.png" alt="Welcome tour"><br>Welcome tour | <img src="docs/screenshots/main-dark.png" alt="Dark mode"><br>Dark mode |
 | <img src="docs/screenshots/download-dialog.png" alt="Download dialog"><br>Download a file | <img src="docs/screenshots/video-quality.png" alt="Video quality picker"><br>Choose a video quality |
 | <img src="docs/screenshots/progress.png" alt="Progress window"><br>Progress | <img src="docs/screenshots/browsers.png" alt="Connect your browsers"><br>Connect your browsers |
-| <img src="docs/screenshots/settings.png" alt="Settings"><br>Settings | <img src="docs/screenshots/empty.png" alt="Getting started"><br>Getting started |
+| <img src="docs/screenshots/options.png" alt="Options"><br>Options | <img src="docs/screenshots/scheduler.png" alt="Scheduler"><br>Scheduler |
 
 ## 💝 Like Swoop?
 
@@ -71,7 +72,7 @@ Swoop is free and always will be. If it saves you time and you'd like to say tha
 
 It usually arrives within 15 minutes. Thank you, it really helps! (Amazon.in gift cards need an Indian payment card. A ⭐ star on this repo is a lovely thank-you too.)
 
-Inside Swoop, the ♥ button (top right) opens the same page.
+Inside Swoop, **Help → Support Swoop** opens the same page.
 
 ## Questions
 
@@ -90,7 +91,13 @@ Browsers only let their own web stores add extensions automatically. That protec
 <details>
 <summary><b>Can it download Netflix, Prime Video, Disney+ or Spotify?</b></summary>
 
-No. Those services lock their streams with DRM copy protection, and Swoop doesn't break it. Please only download content you have the right to download.
+No. Those services lock their streams with DRM copy protection, and Swoop doesn't break it; it tells you so right away. Their own apps can save titles for watching offline. Please only download content you have the right to download.
+</details>
+
+<details>
+<summary><b>Why does Swoop run in the background?</b></summary>
+
+It starts with your browser and waits in the system tray, so that it can find videos while pages load and answer a click at once. You can turn that off in **Options → General → Start with your browser**; the first click then starts Swoop.
 </details>
 
 <details>
@@ -108,7 +115,7 @@ Windows Settings → Apps → Swoop → Uninstall. This also removes the browser
 <details>
 <summary><b>A download stopped with "the link expired"</b></summary>
 
-Some sites give each download a temporary link. Click **Fix link**, start the download again on the website, copy the new link and paste it. Swoop keeps everything downloaded so far.
+Some sites give each download a temporary link. The download's window then shows how to get a new one: open the page, copy the download link there, and Swoop fills it in. Everything downloaded so far is kept.
 </details>
 
 ## Build from source

@@ -1,7 +1,9 @@
 //! Site video downloads through yt-dlp (+ ffmpeg for merging audio and video).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,9 +11,12 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::fetch::Trouble;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Finds a helper executable next to the app (bundled sidecar) or on PATH.
+/// Finds a helper executable next to the app (bundled sidecar), on PATH, or
+/// where winget puts it.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
     let file = format!("{name}.exe");
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -22,7 +27,29 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         dirs.extend(std::env::split_paths(&path));
     }
-    dirs.into_iter().map(|d| d.join(&file)).find(|p| p.is_file())
+    let winget = std::env::var_os("LOCALAPPDATA").map(|d| Path::new(&d).join("Microsoft").join("WinGet"));
+    dirs.into_iter().map(|d| d.join(&file)).find(|p| p.is_file()).or_else(|| find_in_winget(&winget?, &file))
+}
+
+/// A program winget installed is on PATH through a link in its `Links` folder,
+/// but not for a Swoop started before that, and the link can go missing (an
+/// upgrade cut off halfway). The program itself is in its package's folder,
+/// often inside another one (`ffmpeg-9.1-full_build\bin`).
+fn find_in_winget(winget: &Path, file: &str) -> Option<PathBuf> {
+    let link = winget.join("Links").join(file);
+    if link.is_file() {
+        return Some(link);
+    }
+    let folders = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
+    };
+    let mut found: Vec<PathBuf> = Vec::new();
+    for package in folders(&winget.join("Packages")) {
+        for dir in std::iter::once(package.clone()).chain(folders(&package)) {
+            found.extend([dir.join(file), dir.join("bin").join(file)].into_iter().filter(|p| p.is_file()));
+        }
+    }
+    found.into_iter().max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
 fn ytdlp() -> Result<PathBuf, String> {
@@ -46,6 +73,12 @@ pub struct Choice {
     pub label: String,
     pub height: Option<u32>,
     pub size: Option<u64>,
+    /// `size` is worked out from the bit rate, not known.
+    #[serde(default)]
+    pub approx: bool,
+    /// The type the finished file has, when known.
+    #[serde(default)]
+    pub ext: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -64,10 +97,88 @@ fn has_login(headers: &[(String, String)], cookies_file: Option<&str>) -> bool {
     cookies_file.is_some() || headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
 }
 
+pub(crate) fn is_youtube(url: &str) -> bool {
+    host_of(url).is_some_and(|h| ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter().any(|y| h == *y || h.ends_with(&format!(".{y}"))))
+}
+
+/// Whether to show a site the browser's cookies. Most are asked signed in,
+/// and signed out only if they refuse. YouTube the other way round: signed out
+/// it answers in about a second, while its signed-in players need a JavaScript
+/// runtime and take five (and it dislikes accounts used by other programs), so
+/// the cookies are kept for videos that can't be read without. But when
+/// YouTube takes this PC for a bot, it does so for hours: signed in at once then.
+struct Login {
+    youtube: bool,
+    possible: bool,
+    signed_in: bool,
+    second: bool,
+}
+
+/// When YouTube last insisted on a login to believe it's not a bot.
+static BOT_CHECK: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn is_bot_check(err: &str) -> bool {
+    err.contains("not a bot")
+}
+
+const TOO_MANY: &str = "The site turns away requests from your internet connection at the moment because there were too many. Try again in an hour or two.";
+/// Sites that said so, or asked whether it's a bot, and when. More requests
+/// would only make it last longer: for a while nothing is looked up there in
+/// advance, only what somebody clicks.
+static ENOUGH: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::LazyLock::new(Default::default);
+const BREAK: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+
+fn note_break(url: &str, err: &str) {
+    if err == TOO_MANY || is_bot_check(err) {
+        ENOUGH.lock().unwrap().insert(site_name(url), std::time::Instant::now());
+    }
+}
+
+pub fn had_enough(url: &str) -> bool {
+    ENOUGH.lock().unwrap().get(&site_name(url)).is_some_and(|at| at.elapsed() < BREAK)
+}
+
+fn site_name(url: &str) -> String {
+    if is_youtube(url) { "youtube.com".into() } else { host_of(url).unwrap_or_default() }
+}
+
+impl Login {
+    fn new(url: &str, headers: &[(String, String)], cookies_file: Option<&str>) -> Self {
+        let checked = BOT_CHECK.lock().unwrap().is_some_and(|at| at.elapsed() < BREAK);
+        Self::after_check(url, has_login(headers, cookies_file), checked)
+    }
+
+    fn after_check(url: &str, possible: bool, checked: bool) -> Self {
+        let youtube = is_youtube(url);
+        Self { youtube, possible, signed_in: possible && (!youtube || checked), second: false }
+    }
+
+    /// Whether yt-dlp may start a JavaScript runtime.
+    fn js(&self) -> bool {
+        !self.youtube || self.second || self.signed_in
+    }
+
+    /// After a failure: true when asking the other way is worth it.
+    fn try_other(&mut self, err: &str) -> bool {
+        let worth_it = if self.youtube { !is_transient(err) && !is_locked(err) && err != TOO_SLOW } else { self.signed_in && signed_out_may_help(err) };
+        if self.second || !worth_it {
+            return false;
+        }
+        self.second = true;
+        self.signed_in = self.possible && self.youtube && !self.signed_in;
+        if self.youtube && self.signed_in && is_bot_check(err) {
+            *BOT_CHECK.lock().unwrap() = Some(std::time::Instant::now());
+        }
+        true
+    }
+}
+
 /// `signed_in: false` leaves out the browser's cookies (file and header).
 fn common_args(headers: &[(String, String)], cookies_file: Option<&str>, signed_in: bool) -> Vec<String> {
     let cookies_file = cookies_file.filter(|_| signed_in);
-    let mut a = vec!["--no-playlist".into(), "--no-warnings".into(), "--windows-filenames".into()];
+    // A page with several videos: the first one (the rest would only be read
+    // for nothing, or be saved under the same name).
+    let mut a: Vec<String> = ["--no-playlist", "--playlist-items", "1", "--no-warnings", "--windows-filenames"].map(String::from).to_vec();
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("cookie") && (cookies_file.is_some() || !signed_in) {
             continue;
@@ -98,13 +209,32 @@ pub fn friendly_error(stderr: &str) -> String {
             return w.trim_start_matches("WARNING:").trim().to_string();
         }
     }
-    if msg.contains("DRM") {
-        "This video is DRM-protected and can't be downloaded.".into()
+    if is_locked(&msg) {
+        LOCKED.into()
     } else if msg.contains("Unsupported URL") {
         "This site isn't supported for video extraction.".into()
+    } else if msg.contains("HTTP Error 429") {
+        TOO_MANY.into()
     } else {
-        msg
+        for_people(&msg)
     }
+}
+
+/// yt-dlp's message without the parts that are for people who run it by hand:
+/// `[site] <id>:` in front of it, advice about its options behind it.
+fn for_people(msg: &str) -> String {
+    let said = msg.strip_prefix('[').and_then(|m| m.split_once("] ")).and_then(|(_, m)| m.split_once(": ")).map_or(msg, |(_, m)| m);
+    let advice = ["Use --", "use --", "See  http", "See http", "; please report this issue", "please report this issue"];
+    let end = advice.iter().filter_map(|k| said.find(k)).min().unwrap_or(said.len());
+    let short = said[..end].trim().trim_end_matches([';', ',', '(']).trim_end();
+    if short.is_empty() {
+        return msg.to_string();
+    }
+    let account = said.contains("--cookies") || said.contains("--username");
+    if account && !short.contains("not a bot") {
+        return format!("{}. Sign in to the site in your browser, then try again.", short.trim_end_matches('.'));
+    }
+    short.to_string()
 }
 
 /// A connection that dropped or stalled mid-request, as opposed to an answer
@@ -253,7 +383,7 @@ impl NetworkRetry {
             // internet providers block sites. A browser can still get through
             // with its own VPN (Opera's, for example), which Swoop can't use.
             return format!(
-                "Your internet provider seems to block {site}: the connection was cut off every time ({} tries). If your browser shows the site, it's probably using its own VPN, which Swoop can't use. Turn on a VPN for the whole PC (for example Cloudflare WARP in WARP mode, not DNS-only) or set a proxy in Settings → Advanced, then try again.",
+                "Your internet provider seems to block {site}: the connection was cut off every time ({} tries). If your browser shows the site, it's probably using its own VPN, which Swoop can't use. Turn on a VPN for the whole PC (for example Cloudflare WARP in WARP mode, not DNS-only) or set a proxy in Options → Advanced, then try again.",
                 self.attempt
             );
         }
@@ -261,18 +391,33 @@ impl NetworkRetry {
     }
 }
 
-pub async fn info(url: &str, headers: &[(String, String)], cookies_file: Option<&str>) -> Result<VideoInfo, String> {
+/// Everything a lookup needs besides the address.
+#[derive(Clone, Copy, Default)]
+pub struct Access<'a> {
+    pub headers: &'a [(String, String)],
+    pub cookies_file: Option<&'a str>,
+    pub proxy: Option<&'a str>,
+    /// The user's "prefer MP4" setting: decides which formats make up a quality.
+    pub prefer_mp4: bool,
+}
+
+pub async fn info(url: &str, access: Access<'_>) -> Result<VideoInfo, String> {
     let mut retry = NetworkRetry::new(url);
     let started = std::time::Instant::now();
-    let (mut signed_in, mut repaired) = (true, false);
+    let mut login = Login::new(url, access.headers, access.cookies_file);
+    let mut repaired = false;
     loop {
-        match info_once(url, headers, cookies_file, signed_in, &retry).await {
+        let found = info_once(url, access, &login, &retry).await;
+        if let Err(e) = &found {
+            note_break(url, e);
+        }
+        match found {
             Ok(i) => {
                 retry.succeeded();
                 return Ok(i);
             }
             Err(e) if retry.try_browser(&e) => {}
-            Err(e) if signed_in && has_login(headers, cookies_file) && signed_out_may_help(&e) => signed_in = false,
+            Err(e) if login.try_other(&e) => {}
             Err(e) if !repaired && is_broken_install(&e) => {
                 repaired = true;
                 if !repair_ytdlp().await {
@@ -288,16 +433,94 @@ pub async fn info(url: &str, headers: &[(String, String)], cookies_file: Option<
     }
 }
 
-async fn info_once(url: &str, headers: &[(String, String)], cookies_file: Option<&str>, signed_in: bool, route: &NetworkRetry) -> Result<VideoInfo, String> {
-    let mut cmd = command(&ytdlp()?);
-    cmd.arg("-J").args(common_args(headers, cookies_file, signed_in)).args(["--socket-timeout", "15"]);
+/// The qualities Swoop offers, as the helper wants them (see
+/// `ytdlp_worker.py`): `format_args` for each, `{h}` standing for a height.
+fn wanted_picks(prefer_mp4: bool) -> Value {
+    let picks = ["best", "h{h}", "audio"].map(|id| {
+        let args = format_args(id, prefer_mp4);
+        let after = |flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+        serde_json::json!({ "id": id, "format": after("-f"), "sort": after("-S"), "merge": after("--merge-output-format") })
+    });
+    Value::Array(picks.to_vec())
+}
+
+async fn info_once(url: &str, access: Access<'_>, login: &Login, route: &NetworkRetry) -> Result<VideoInfo, String> {
+    let mut args = vec!["-J".to_string()];
+    args.extend(common_args(access.headers, access.cookies_file, login.signed_in));
+    args.extend(["--socket-timeout".into(), "15".into()]);
+    if let Some(p) = access.proxy {
+        args.extend(["--proxy".into(), p.into()]);
+    }
     if route.ipv4 {
-        cmd.arg("--force-ipv4");
+        args.push("--force-ipv4".into());
     }
     if route.browser {
-        cmd.args(["--impersonate", "chrome"]);
+        args.extend(["--impersonate".into(), "chrome".into()]);
     }
-    let run = cmd.arg("--").arg(url).stdout(Stdio::piped()).stderr(Stdio::piped()).output();
+    let mut lookup = match crate::worker::look_up(url, &args, login.js(), &wanted_picks(access.prefer_mp4), LOOKUP_LIMIT).await {
+        Some(Ok(mut v)) => Lookup { info: v["info"].take(), picks: serde_json::from_value(v["picks"].take()).unwrap_or_default() },
+        Some(Err(stderr)) => return Err(friendly_error(&stderr)),
+        None => Lookup { info: run_lookup(url, &args).await?, picks: HashMap::new() },
+    };
+    // A page with several videos (without the helper): its first one.
+    if let Some(first) = lookup.info["entries"].as_array_mut().and_then(|e| e.first_mut()) {
+        lookup.info = first.take();
+    }
+    if misread_page(&lookup.info) {
+        return Err(MISREAD.into());
+    }
+    tidy_names(&mut lookup);
+    let info = parse_info(&lookup);
+    remember_lookup(url, lookup);
+    Ok(info)
+}
+
+/// What yt-dlp makes up for a player on a site it doesn't know isn't for people:
+/// it numbers even a page's only video ("Title (1)"), and a file whose address
+/// doesn't say what it is becomes an ".unknown_video". That's most likely an
+/// mp4; `named_by_content` puts it right if it isn't.
+fn tidy_names(lookup: &mut Lookup) {
+    if lookup.info["extractor_key"] == "HTML5MediaEmbed" {
+        if let Some(title) = lookup.info["title"].as_str().and_then(|t| t.strip_suffix(" (1)")).map(str::to_owned) {
+            lookup.info["title"] = title.into();
+        }
+    }
+    let unknown = |ext: &str| ext == "unknown_video";
+    for f in lookup.info["formats"].as_array_mut().into_iter().flatten() {
+        if f["ext"].as_str().is_some_and(unknown) {
+            f["ext"] = "mp4".into();
+        }
+    }
+    for p in lookup.picks.values_mut() {
+        if p.ext.as_deref().is_some_and(unknown) {
+            p.ext = Some("mp4".into());
+        }
+    }
+}
+
+/// Renames a finished video whose first bytes say that it's something else than
+/// its address had led to believe.
+pub fn named_by_content(path: PathBuf) -> PathBuf {
+    let mut start = Vec::new();
+    let _ = std::fs::File::open(&path).and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, 64), &mut start));
+    let is = match start.as_slice() {
+        [0x1a, 0x45, 0xdf, 0xa3, rest @ ..] => Some(if rest.windows(8).any(|w| w == b"matroska") { "mkv" } else { "webm" }),
+        [b'F', b'L', b'V', ..] => Some("flv"),
+        [b'O', b'g', b'g', b'S', ..] => Some("ogv"),
+        _ => None,
+    };
+    let ext = match (path.extension().and_then(|e| e.to_str()), is) {
+        (Some("unknown_video"), is) => is.unwrap_or("mp4"),
+        (Some("mp4"), Some(is)) => is,
+        _ => return path,
+    };
+    let better = swoop_engine::unique_path(&path.with_extension(ext));
+    if std::fs::rename(&path, &better).is_ok() { better } else { path }
+}
+
+/// A lookup by starting yt-dlp, for when the helper isn't running.
+async fn run_lookup(url: &str, args: &[String]) -> Result<Value, String> {
+    let run = command(&ytdlp()?).args(args).arg("--").arg(url).stdout(Stdio::piped()).stderr(Stdio::piped()).output();
     // Stopped (and yt-dlp killed, see `command`) when it takes too long.
     let out = match tokio::time::timeout(LOOKUP_LIMIT, run).await {
         Ok(out) => out.map_err(|e| e.to_string())?,
@@ -306,32 +529,79 @@ async fn info_once(url: &str, headers: &[(String, String)], cookies_file: Option
     if !out.status.success() {
         return Err(friendly_error(&String::from_utf8_lossy(&out.stderr)));
     }
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    if misread_page(&v) {
-        return Err(MISREAD.into());
-    }
-    remember_lookup(url, out.stdout);
-    Ok(parse_info(&v))
+    serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())
 }
 
-/// yt-dlp's full answers to recent lookups (`-J`), by address. A download
-/// that starts soon after hands its lookup back (`--load-info-json`) instead
-/// of having yt-dlp read the page all over again: seconds saved per video.
-static LOOKUPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, std::sync::Arc<Vec<u8>>)>>> =
-    std::sync::LazyLock::new(Default::default);
-/// Video addresses in a lookup are signed for a while; well within that.
-const LOOKUP_REUSE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The formats that make up one quality, as yt-dlp chose them, and the type
+/// the finished file has.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Pick {
+    pub formats: Vec<String>,
+    #[serde(default)]
+    pub ext: Option<String>,
+}
 
-fn remember_lookup(url: &str, json: Vec<u8>) {
+/// What yt-dlp found at an address: its full answer (`-J`), and which of its
+/// formats make up each quality (empty when it was read without the helper).
+#[derive(Debug, Default)]
+pub struct Lookup {
+    pub info: Value,
+    pub picks: HashMap<String, Pick>,
+}
+
+impl Lookup {
+    pub fn format(&self, id: &str) -> Option<&Value> {
+        self.info["formats"].as_array()?.iter().find(|f| f["format_id"].as_str() == Some(id))
+    }
+
+    /// The formats for a quality: that one, else the tallest that isn't
+    /// taller, else the best there is (as `format_args` has yt-dlp choose).
+    pub fn pick(&self, choice: &str) -> Option<&Pick> {
+        let height = |id: &str| id.strip_prefix('h').and_then(|h| h.parse::<u32>().ok());
+        let lower = |want| self.picks.iter().filter(|(id, _)| height(id).is_some_and(|h| h <= want)).max_by_key(|(id, _)| height(id)).map(|(_, p)| p);
+        self.picks.get(choice).or_else(|| lower(height(choice)?).or_else(|| self.picks.get("best")))
+    }
+
+    /// The size of a quality's formats together; `None` if any is unknown.
+    fn size_of(&self, pick: &Pick) -> Option<u64> {
+        pick.formats.iter().map(|id| self.format(id).and_then(fsize)).sum()
+    }
+}
+
+/// Recent lookups by address. A download that starts later uses the video
+/// addresses in them, or hands them back to yt-dlp (`--load-info-json`),
+/// instead of having the page read all over again: seconds saved per video.
+static LOOKUPS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (std::time::Instant, Arc<Lookup>)>>> = std::sync::LazyLock::new(Default::default);
+/// Video addresses are signed for an hour or more, usually. One that expired
+/// sooner only costs a refused request: the page is then read afresh.
+pub const LOOKUP_REUSE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+pub(crate) fn remember_lookup(url: &str, lookup: Lookup) {
     let mut m = LOOKUPS.lock().unwrap();
     m.retain(|_, (at, _)| at.elapsed() < LOOKUP_REUSE);
-    if m.len() < 50 {
-        m.insert(url.to_string(), (std::time::Instant::now(), std::sync::Arc::new(json)));
+    if m.len() >= 60 {
+        if let Some(oldest) = m.iter().min_by_key(|(_, (at, _))| *at).map(|(u, _)| u.clone()) {
+            m.remove(&oldest);
+        }
+    }
+    m.insert(url.to_string(), (std::time::Instant::now(), Arc::new(lookup)));
+}
+
+pub fn recent_lookup(url: &str) -> Option<Arc<Lookup>> {
+    LOOKUPS.lock().unwrap().get(url).filter(|(at, _)| at.elapsed() < LOOKUP_REUSE).map(|(_, l)| l.clone())
+}
+
+/// Forgets a lookup whose addresses don't work, or no longer do.
+pub async fn forget_lookup(url: &str) {
+    LOOKUPS.lock().unwrap().remove(url);
+    if is_youtube(url) {
+        crate::worker::change_visitor().await;
     }
 }
 
-fn recent_lookup(url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
-    LOOKUPS.lock().unwrap().get(url).filter(|(at, _)| at.elapsed() < LOOKUP_REUSE).map(|(_, j)| j.clone())
+/// Forgets them all: a setting changed that they depend on.
+pub fn forget_lookups() {
+    LOOKUPS.lock().unwrap().clear();
 }
 
 /// A recent lookup of `url` written to a temporary file for yt-dlp; the file
@@ -340,9 +610,9 @@ struct SavedLookup(PathBuf);
 
 impl SavedLookup {
     fn for_url(url: &str) -> Option<Self> {
-        let json = recent_lookup(url)?;
+        let json = serde_json::to_vec(&recent_lookup(url)?.info).ok()?;
         let path = std::env::temp_dir().join(format!("swoop-lookup-{}-{:x}.info.json", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos()));
-        std::fs::write(&path, json.as_slice()).ok()?;
+        std::fs::write(&path, json).ok()?;
         Some(Self(path))
     }
 }
@@ -353,11 +623,12 @@ impl Drop for SavedLookup {
     }
 }
 
-fn fsize(f: &Value) -> Option<u64> {
+pub(crate) fn fsize(f: &Value) -> Option<u64> {
     f["filesize"].as_u64().or_else(|| f["filesize_approx"].as_u64())
 }
 
-pub fn parse_info(v: &Value) -> VideoInfo {
+pub fn parse_info(lookup: &Lookup) -> VideoInfo {
+    let v = &lookup.info;
     let formats = v["formats"].as_array().cloned().unwrap_or_default();
     let is_video = |f: &Value| f["vcodec"].as_str().is_some_and(|c| c != "none");
     let is_audio_only = |f: &Value| f["vcodec"].as_str() == Some("none") && f["acodec"].as_str().is_some_and(|c| c != "none");
@@ -370,7 +641,7 @@ pub fn parse_info(v: &Value) -> VideoInfo {
     heights.sort_unstable_by(|a, b| b.cmp(a));
     heights.dedup();
 
-    let mut choices = vec![Choice { id: "best".into(), label: "Best quality".into(), height: heights.first().copied(), size: None }];
+    let mut choices = vec![Choice { id: "best".into(), label: "Best quality".into(), height: heights.first().copied(), size: None, approx: false, ext: None }];
     for h in heights {
         let best = formats
             .iter()
@@ -381,13 +652,21 @@ pub fn parse_info(v: &Value) -> VideoInfo {
             let has_audio = f["acodec"].as_str().is_some_and(|c| c != "none");
             Some(if has_audio { vs } else { vs + audio_size.unwrap_or(0) })
         });
-        choices.push(Choice { id: format!("h{h}"), label: format!("{h}p"), height: Some(h), size });
+        choices.push(Choice { id: format!("h{h}"), label: format!("{h}p"), height: Some(h), size, approx: false, ext: None });
     }
     if best_audio.is_some() || formats.is_empty() {
-        choices.push(Choice { id: "audio".into(), label: "Audio only (MP3)".into(), height: None, size: audio_size });
+        choices.push(Choice { id: "audio".into(), label: "Audio only (MP3)".into(), height: None, size: audio_size, approx: false, ext: Some("mp3".into()) });
     }
     // "Best" resolves to the top resolution.
     choices[0].size = choices.get(1).filter(|c| c.height.is_some()).and_then(|c| c.size);
+    // Those sizes are a guess at what yt-dlp would pick; better to know.
+    for c in &mut choices {
+        if let Some(pick) = lookup.picks.get(&c.id) {
+            c.size = lookup.size_of(pick).or(c.size);
+            c.approx = c.size.is_some() && !pick.formats.iter().all(|id| lookup.format(id).is_some_and(|f| f["filesize"].is_u64()));
+            c.ext = c.ext.take().or_else(|| pick.ext.clone());
+        }
+    }
 
     VideoInfo {
         title: v["title"].as_str().unwrap_or("video").to_string(),
@@ -400,6 +679,102 @@ pub fn parse_info(v: &Value) -> VideoInfo {
     }
 }
 
+/// Sites whose films only play inside the site's own app or player: every one
+/// is encrypted (DRM). Swoop says so at once instead of trying.
+const LOCKED_SITES: &[(&str, &[&str])] = &[
+    ("Netflix", &["netflix.com"]),
+    ("Prime Video", &["primevideo.com"]),
+    ("Disney+", &["disneyplus.com"]),
+    ("Max", &["max.com", "hbomax.com"]),
+    ("Hulu", &["hulu.com"]),
+    ("Apple TV", &["tv.apple.com"]),
+    ("Paramount+", &["paramountplus.com"]),
+    ("Peacock", &["peacocktv.com"]),
+];
+
+/// Whether `url`, typed or copied, is surely the page of one video, not a
+/// file to download. Only the big sites' pages are told by their address.
+pub fn is_video_page(url: &str) -> bool {
+    let (Some(host), Ok(u)) = (host_of(url), url::Url::parse(url)) else { return false };
+    let on = |site: &str| host == site || host.ends_with(&format!(".{site}"));
+    let has = |key: &str| u.query_pairs().any(|(k, v)| k == key && !v.is_empty());
+    let path: Vec<&str> = u.path().split('/').filter(|p| !p.is_empty()).collect();
+    let digits = |s: &str| s.len() > 5 && s.bytes().all(|b| b.is_ascii_digit());
+    match path.as_slice() {
+        ["watch"] => (on("youtube.com") || on("facebook.com")) && has("v"),
+        ["shorts" | "live", _] => on("youtube.com"),
+        [_] if on("youtu.be") || on("clips.twitch.tv") => true,
+        [id] => on("vimeo.com") && digits(id),
+        ["video", _, ..] => on("dailymotion.com") || on("bilibili.com"),
+        ["videos", id] => on("twitch.tv") && digits(id),
+        [_, "clip", _] => on("twitch.tv"),
+        [_, "video", id] => on("tiktok.com") && digits(id),
+        ["reel", _] => on("instagram.com") || on("facebook.com"),
+        ["reels" | "p" | "tv", _] => on("instagram.com"),
+        [_, "videos", ..] => on("facebook.com"),
+        [_, "status", id, ..] => (on("x.com") || on("twitter.com")) && digits(id),
+        _ => false,
+    }
+}
+
+/// The name of the copy-protected site `url` is on, if it's one.
+pub fn locked_site(url: &str) -> Option<&'static str> {
+    let host = host_of(url)?;
+    let on = |site: &str| host == site || host.ends_with(&format!(".{site}"));
+    let amazon = || host.split('.').any(|part| part == "amazon") && url.contains("/gp/video/");
+    LOCKED_SITES.iter().find(|(_, hosts)| hosts.iter().any(|h| on(h))).map(|(name, _)| *name).or_else(|| amazon().then_some("Prime Video"))
+}
+
+pub fn locked_message(site: &str) -> String {
+    format!("{site} locks its videos with copy protection (DRM), so no download manager can save them. To watch offline, use the download button in the {site} app.")
+}
+
+pub const LOCKED: &str = "This video is copy-protected (DRM) and can't be downloaded.";
+
+pub fn is_locked(err: &str) -> bool {
+    err.contains("DRM")
+}
+
+/// The quality a download would get for `id`: that one, else the tallest that
+/// isn't taller (see `format_args`), else the best there is.
+pub fn choice_for<'a>(info: &'a VideoInfo, id: &str) -> Option<&'a Choice> {
+    let by_id = |id: &str| info.choices.iter().find(|c| c.id == id);
+    let want: Option<u32> = id.strip_prefix('h').and_then(|h| h.parse().ok());
+    let lower = || info.choices.iter().filter(|c| c.id.starts_with('h') && c.height <= want).max_by_key(|c| c.height);
+    by_id(id).or_else(|| want.and_then(|_| lower().or_else(|| by_id("best"))))
+}
+
+/// A video's title as a file name. Short enough for what's added while it
+/// downloads (`.f137.mp4.part.meta`) to still fit a Windows path.
+pub fn file_name_for(title: &str, ext: &str) -> String {
+    let title = title.trim();
+    let short: String = if title.is_empty() { "video" } else { title }.chars().take(150).collect();
+    swoop_engine::sanitize_file_name(&format!("{}.{ext}", short.trim_end()))
+}
+
+/// The type a video address gives away, else mp4.
+pub fn file_ext(url: &str) -> &'static str {
+    let name = file_part(url).unwrap_or_default().to_ascii_lowercase();
+    ["mp4", "webm", "mkv", "mov", "m4v", "flv", "avi", "mp3", "m4a", "ogg", "opus"].into_iter().find(|e| name.ends_with(&format!(".{e}"))).unwrap_or("mp4")
+}
+
+/// The plain video file a page shows: the one its player has open, else the
+/// biggest one it loaded (small ones are previews and adverts).
+pub fn playing_file(streams: &[crate::capture::MediaStream]) -> Option<&crate::capture::MediaStream> {
+    let files = || streams.iter().filter(|s| s.kind == "file");
+    files().find(|s| s.playing).or_else(|| files().max_by_key(|s| s.size))
+}
+
+/// What the browser extension is told about a page's video.
+pub fn for_browser(page_url: &str, found: &InfoResult) -> Value {
+    match found {
+        Ok((info, _)) => serde_json::json!({
+            "pageUrl": page_url, "state": "ready", "title": info.title, "duration": info.duration, "live": info.is_live, "choices": info.choices,
+        }),
+        Err(e) => serde_json::json!({ "pageUrl": page_url, "state": if is_locked(e) { "locked" } else { "failed" }, "error": e }),
+    }
+}
+
 /// What a page's video info lookup produced: the info and the URL yt-dlp could
 /// read (the page itself or a sniffed stream manifest).
 pub type InfoResult = Result<(VideoInfo, String), String>;
@@ -409,7 +784,14 @@ pub type InfoResult = Result<(VideoInfo, String), String>;
 /// for that same lookup instead of starting another yt-dlp).
 pub struct InfoCache {
     ttl: std::time::Duration,
-    entries: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, std::sync::Arc<tokio::sync::OnceCell<InfoResult>>)>>,
+    entries: std::sync::Mutex<HashMap<String, Entry>>,
+}
+
+struct Entry {
+    at: std::time::Instant,
+    cell: Arc<tokio::sync::OnceCell<InfoResult>>,
+    /// The streams the page had played by then.
+    streams: Vec<String>,
 }
 
 impl InfoCache {
@@ -417,32 +799,47 @@ impl InfoCache {
         Self { ttl, entries: Default::default() }
     }
 
-    /// A finished, successful lookup that's still remembered.
-    pub fn peek(&self, key: &str) -> Option<VideoInfo> {
+    /// A finished, successful lookup that's still remembered, and the address
+    /// it was read from.
+    pub fn peek(&self, key: &str) -> Option<(VideoInfo, String)> {
         let m = self.entries.lock().unwrap();
-        let (_, cell) = m.get(key).filter(|(at, _)| at.elapsed() < self.ttl)?;
-        cell.get()?.as_ref().ok().map(|(info, _)| info.clone())
+        let e = m.get(key).filter(|e| e.at.elapsed() < self.ttl)?;
+        e.cell.get()?.as_ref().ok().cloned()
+    }
+
+    /// Whether the page had already played `stream` when it was looked up.
+    pub fn knew(&self, key: &str, stream: &str) -> bool {
+        self.entries.lock().unwrap().get(key).is_some_and(|e| e.streams.iter().any(|s| s == stream))
+    }
+
+    pub fn forget(&self, key: &str) {
+        self.entries.lock().unwrap().remove(key);
+    }
+
+    pub fn forget_all(&self) {
+        self.entries.lock().unwrap().clear();
     }
 
     pub fn is_known(&self, key: &str) -> bool {
-        self.entries.lock().unwrap().get(key).is_some_and(|(at, _)| at.elapsed() < self.ttl)
+        self.entries.lock().unwrap().get(key).is_some_and(|e| e.at.elapsed() < self.ttl)
     }
 
-    pub async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> InfoResult
+    pub async fn get_or_fetch<F, Fut>(&self, key: &str, streams: &[String], fetch: F) -> InfoResult
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = InfoResult>,
     {
         let cell = {
             let mut m = self.entries.lock().unwrap();
-            m.retain(|_, (at, _)| at.elapsed() < self.ttl);
-            m.entry(key.to_string()).or_insert_with(|| (std::time::Instant::now(), Default::default())).1.clone()
+            m.retain(|_, e| e.at.elapsed() < self.ttl);
+            let new = || Entry { at: std::time::Instant::now(), cell: Default::default(), streams: streams.to_vec() };
+            m.entry(key.to_string()).or_insert_with(new).cell.clone()
         };
         let result = cell.get_or_init(fetch).await.clone();
         if result.is_err() {
             // Don't remember failures: the next click should try again.
             let mut m = self.entries.lock().unwrap();
-            if m.get(key).is_some_and(|(_, c)| std::sync::Arc::ptr_eq(c, &cell)) {
+            if m.get(key).is_some_and(|e| Arc::ptr_eq(&e.cell, &cell)) {
                 m.remove(key);
             }
         }
@@ -467,20 +864,21 @@ fn host_of(url: &str) -> Option<String> {
 /// A sniffed stream's info: an `.m3u8`'s quality list is read directly (a
 /// second or two); anything else, or a stream that can't be read that way,
 /// goes to yt-dlp.
-async fn stream_info(url: &str, headers: &[(String, String)], cookies_file: Option<&str>) -> Result<VideoInfo, String> {
+async fn stream_info(url: &str, access: Access<'_>) -> Result<VideoInfo, String> {
     if crate::hls::is_hls(url) {
-        if let Ok(i) = crate::hls::info(url, headers).await {
+        if let Ok(i) = crate::hls::info(url, access.headers, access.proxy).await {
             return Ok(i);
         }
     }
-    info(url, headers, cookies_file).await
+    info(url, access).await
 }
 
-pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, String)], cookies_file: Option<&str>) -> InfoResult {
+pub async fn extract(page_url: &str, manifests: &[String], access: Access<'_>) -> InfoResult {
+    let Access { headers, cookies_file, proxy, prefer_mp4 } = access;
     let page_host = host_of(page_url);
     if page_host.as_ref().is_some_and(|h| STREAM_FIRST.lock().unwrap().contains(h)) {
         for url in manifests.iter().take(3).filter(|u| crate::hls::is_hls(u)) {
-            if let Ok(i) = crate::hls::info(url, headers).await {
+            if let Ok(i) = crate::hls::info(url, headers, proxy).await {
                 return Ok((i, url.clone()));
             }
         }
@@ -499,12 +897,14 @@ pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, S
         }
     };
     let first = streams.next().map(|m| {
-        let (url, h) = (m.clone(), headers.to_vec());
+        let (url, h, proxy) = (m.clone(), headers.to_vec(), proxy.map(str::to_owned));
         let cookies = cookie_copy.clone().filter(|copy| cookies_file.is_some_and(|c| std::fs::copy(c, copy).is_ok()));
-        let task = tauri::async_runtime::spawn(async move { stream_info(&url, &h, cookies.as_deref()).await });
+        let task = tauri::async_runtime::spawn(async move {
+            stream_info(&url, Access { headers: &h, cookies_file: cookies.as_deref(), proxy: proxy.as_deref(), prefer_mp4 }).await
+        });
         (m.clone(), task)
     });
-    let mut error = match info(page_url, headers, cookies_file).await {
+    let mut error = match info(page_url, access).await {
         Ok(i) => {
             if let Some((_, task)) = &first {
                 task.abort();
@@ -515,7 +915,7 @@ pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, S
         Err(e) => e,
     };
     if let Some((url, task)) = first {
-        if error.contains("DRM") {
+        if is_locked(&error) {
             task.abort();
             forget_copy();
             return Err(error);
@@ -532,10 +932,10 @@ pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, S
         }
     }
     for url in streams {
-        if error.contains("DRM") {
+        if is_locked(&error) {
             break;
         }
-        match stream_info(url, headers, cookies_file).await {
+        match stream_info(url, access).await {
             Ok(i) => {
                 remember();
                 return Ok((i, url.clone()));
@@ -552,7 +952,7 @@ pub async fn extract(page_url: &str, manifests: &[String], headers: &[(String, S
 /// Gone"). A DRM verdict from any of them wins.
 fn keep_error(page: Option<String>, next: String) -> String {
     match page {
-        Some(p) if !next.contains("DRM") => p,
+        Some(p) if !is_locked(&next) => p,
         _ => next,
     }
 }
@@ -683,6 +1083,10 @@ pub struct VideoProgress {
     pub speed: f64,
     pub eta_secs: Option<u64>,
     pub phase: Option<String>,
+    /// How many connections there are, and what they've fetched so far (only
+    /// when Swoop itself does the fetching).
+    pub connections: usize,
+    pub segments: Vec<swoop_engine::Segment>,
 }
 
 pub struct VideoJob<'a> {
@@ -696,31 +1100,35 @@ pub struct VideoJob<'a> {
     pub prefer_mp4: bool,
     pub connections: usize,
     pub speed_limit_kbps: u64,
+    /// The same limit for what Swoop fetches itself: it can change meanwhile.
+    pub limiter: Option<Arc<swoop_engine::RateLimiter>>,
     pub proxy: Option<&'a str>,
 }
 
 /// Runs a download. Returns the final file path, or `Ok(None)` when cancelled
-/// (yt-dlp keeps its `.part` files and resumes next time).
+/// (what's there is kept and used next time).
 pub async fn download(
     job: VideoJob<'_>,
     cancel: CancellationToken,
     mut on_progress: impl FnMut(VideoProgress),
 ) -> Result<Option<PathBuf>, String> {
-    // A stream (.m3u8) Swoop can fetch itself skips yt-dlp's slow start.
-    if crate::hls::takes(&job) {
-        match crate::hls::download(&job, &cancel, &mut on_progress).await {
+    // Swoop itself is much faster at it; yt-dlp takes what it can't do.
+    if crate::fetch::takes(&job) {
+        match crate::fetch::download(&job, &cancel, &mut on_progress).await {
             Ok(r) => return Ok(r),
-            Err(e) => log::info!("fetching the stream directly failed ({e}); using yt-dlp"),
+            Err(Trouble::Final(e)) => return Err(e),
+            Err(Trouble::Elsewhere(e)) => log::info!("leaving this video to yt-dlp: {e}"),
         }
     }
     // A dropped connection is retried (over IPv4); yt-dlp resumes its partial files.
     let mut retry = NetworkRetry::new(job.url);
-    let (mut signed_in, mut repaired) = (true, false);
+    let mut login = Login::new(job.url, job.headers, job.cookies_file);
+    let mut repaired = false;
     // The lookup made when the video was picked, if recent (see `LOOKUPS`).
     let mut saved = SavedLookup::for_url(job.url);
     loop {
         let from = saved.as_ref().map(|s| s.0.as_path());
-        match download_once(&job, signed_in, &cancel, &mut on_progress, retry.ipv4, retry.browser, from).await {
+        match download_once(&job, login.signed_in, &cancel, &mut on_progress, retry.ipv4, retry.browser, from).await {
             Ok(r) => {
                 retry.succeeded();
                 return Ok(r);
@@ -729,8 +1137,9 @@ pub async fn download(
             Err(_) if saved.is_some() => saved = None,
             // Refused (403): try once more connecting the way a browser does.
             Err(e) if retry.try_browser(&e) => {}
-            // Nothing downloadable while signed in: try once more without cookies.
-            Err(e) if signed_in && has_login(job.headers, job.cookies_file) && signed_out_may_help(&e) => signed_in = false,
+            // Nothing downloadable signed in: once more without cookies, or
+            // the other way round (see `Login`).
+            Err(e) if login.try_other(&e) => {}
             Err(e) if !repaired && is_broken_install(&e) => {
                 repaired = true;
                 if !repair_ytdlp().await {
@@ -833,6 +1242,7 @@ async fn download_once(
                 speed: p["speed"].as_f64().unwrap_or(0.0),
                 eta_secs: p["eta"].as_f64().map(|e| e as u64),
                 phase: finished.then(|| "Processing".to_string()),
+                ..Default::default()
             });
         } else if let Some(path) = line.strip_prefix("IDMF") {
             // A JSON string (`%(filepath)j`): ASCII-only, so any title survives.
@@ -877,18 +1287,15 @@ pub fn free_space(dir: &Path) -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-/// Bytes already on disk for this download: yt-dlp's pieces (`<stem>.f315.webm`,
-/// `.part`s) and any half-joined `<stem>.temp.mp4`, which a new join overwrites.
+/// Bytes already on disk for this download: what Swoop collected so far (see
+/// fetch.rs), or yt-dlp's pieces (`<stem>.f315.webm`, `.part`s) and any
+/// half-joined `<stem>.temp.mp4`, which a new join overwrites.
 pub fn bytes_on_disk(dir: &Path, stem: &str) -> u64 {
-    let prefix = format!("{stem}.");
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-        .filter_map(|e| e.metadata().ok())
-        .map(|m| m.len())
-        .sum()
+    let sizes = |dir: &Path, prefix: &str| -> u64 {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.filter(|e| e.file_name().to_string_lossy().starts_with(prefix)).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+    };
+    sizes(dir, &format!("{stem}.")) + sizes(&crate::fetch::work_dir(dir, stem), "")
 }
 
 /// Free space a video of `size` bytes still needs. Picture and sound are
@@ -921,7 +1328,7 @@ pub fn not_enough_space(dir: &Path, needed: u64, free: u64) -> String {
     )
 }
 
-/// yt-dlp's message when ffmpeg couldn't join or convert the file.
+/// The disk is full, or ffmpeg couldn't join or convert the file for yt-dlp.
 pub fn is_postprocess_failure(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     e.contains("conversion failed") || e.contains("no space left on device") || e.contains("there is not enough space on the disk")
@@ -929,7 +1336,7 @@ pub fn is_postprocess_failure(err: &str) -> bool {
 
 pub fn ran_out_while_joining(dir: &Path, needed: u64, free: u64) -> String {
     format!(
-        "{} ran out of space while joining the picture and sound into one file (that needs about {} free; {} is free). The downloaded parts are kept: free up space and click Try again, and Swoop will finish without downloading them again.",
+        "{} ran out of space for this video (putting it together needs about {} free; {} is free). What's downloaded is kept: free up space and click Try again, and Swoop will carry on from there.",
         drive_of(dir),
         gb(needed),
         gb(free)
@@ -965,7 +1372,7 @@ async fn kill_tree(pid: Option<u32>) {
 /// The Python behind a pip-installed yt-dlp (its exe lives in a `Scripts`
 /// folder, with python.exe one level up, or beside it in a virtual
 /// environment); `None` for a standalone yt-dlp.exe.
-fn pip_python(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn pip_python(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     dir.file_name().filter(|n| n.eq_ignore_ascii_case("Scripts"))?;
     [dir.parent()?.join("python.exe"), dir.join("python.exe")].into_iter().find(|p| p.is_file())
@@ -1017,6 +1424,7 @@ pub async fn repair_ytdlp() -> bool {
         return true; // repaired meanwhile
     }
     let Some(py) = pip_python(&exe) else { return false };
+    let _paused = crate::worker::stop_for_update().await;
     // pip's leftovers from the interrupted upgrade.
     if let Some(site) = site_packages(&py) {
         for e in std::fs::read_dir(site).into_iter().flatten().flatten() {
@@ -1051,6 +1459,7 @@ pub async fn update_ytdlp(stamp_file: PathBuf) {
     }
     let Some(exe) = find_binary("yt-dlp") else { return };
     let _guard = TOOL_LOCK.lock().await;
+    let _paused = crate::worker::stop_for_update().await;
     match pip_python(&exe) {
         Some(py) => {
             pip_install(&py, true).await;
@@ -1100,9 +1509,116 @@ pub fn netscape_cookies(cookies: &[BrowserCookie]) -> String {
     s
 }
 
+/// The other way round, for what Swoop fetches itself.
+pub fn read_cookies(file: &str) -> Vec<BrowserCookie> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let cookie = |line: &str| {
+        // Cookies that scripts can't see are marked by a prefix.
+        let line = line.strip_prefix("#HttpOnly_").unwrap_or(line);
+        let [domain, sub, path, secure, _, name, value] = line.split('\t').collect::<Vec<_>>()[..] else { return None };
+        (!line.starts_with('#')).then(|| BrowserCookie {
+            name: name.into(),
+            value: value.into(),
+            domain: domain.into(),
+            path: path.into(),
+            secure: secure == "TRUE",
+            host_only: sub != "TRUE",
+            expiration_date: None,
+        })
+    };
+    text.lines().filter_map(cookie).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_leave_out_advice_for_the_command_line() {
+        let vimeo = "ERROR: [vimeo] 1084537: The web client only works when logged-in. Use --cookies, --cookies-from-browser, --username and --password, --netrc-cmd, or --netrc (vimeo) to provide account credentials. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ";
+        assert_eq!(friendly_error(vimeo), "The web client only works when logged-in. Sign in to the site in your browser, then try again.");
+        assert_eq!(friendly_error("ERROR: [dailymotion] x2: Not found."), "Not found.");
+        let bot = friendly_error("ERROR: [youtube] abc: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/x");
+        assert_eq!(bot, "Sign in to confirm you\u{2019}re not a bot.");
+        assert!(is_bot_check(&bot), "still recognised after the change of wording");
+        let odd = "ERROR: [some] thing: Unable to extract data; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U";
+        assert_eq!(friendly_error(odd), "Unable to extract data");
+        for technical in ["--", "http", "[", "yt-dlp"] {
+            assert!([vimeo, odd].iter().all(|m| !friendly_error(m).contains(technical)), "{technical}");
+        }
+    }
+
+    #[test]
+    fn files_of_unknown_type_get_a_name_to_keep() {
+        let mut found = Lookup {
+            info: serde_json::json!({ "extractor_key": "HTML5MediaEmbed", "title": "My clip (1)", "formats": [{ "format_id": "0", "ext": "unknown_video", "url": "http://x/get?id=1" }] }),
+            picks: HashMap::from([("best".to_string(), Pick { formats: vec!["0".into()], ext: Some("unknown_video".into()) })]),
+        };
+        tidy_names(&mut found);
+        let info = parse_info(&found);
+        assert_eq!((info.title.as_str(), info.choices[0].ext.as_deref()), ("My clip", Some("mp4")));
+        let mut own = Lookup { info: serde_json::json!({ "extractor_key": "Youtube", "title": "Part (1)" }), ..Default::default() };
+        tidy_names(&mut own);
+        assert_eq!(own.info["title"], "Part (1)", "a site's own titles stay");
+
+        let dir = tempfile::tempdir().unwrap();
+        let named = |name: &str, content: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            let now = named_by_content(path);
+            assert_eq!(std::fs::read(&now).unwrap(), content);
+            now.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        let webm = b"\x1a\x45\xdf\xa3\x42\x82\x84webm and so on";
+        let mkv = b"\x1a\x45\xdf\xa3\x42\x82\x88matroska and so on";
+        assert_eq!(named("a.mp4", webm), "a.webm");
+        assert_eq!(named("b.unknown_video", webm), "b.webm");
+        assert_eq!(named("b.unknown_video", mkv), "b.mkv");
+        assert_eq!(named("c.unknown_video", b"\0\0\0\x20ftypisom...."), "c.mp4");
+        assert_eq!(named("d.unknown_video", b"short"), "d.mp4");
+        assert_eq!(named("e.mp4", b"\0\0\0\x20ftypisom...."), "e.mp4");
+        assert_eq!(named("f.mkv", webm), "f.mkv");
+        assert_eq!(named("a.mp4", webm), "a (1).webm", "never over another file");
+    }
+
+    #[test]
+    fn knows_the_pages_of_single_videos_by_their_address() {
+        for page in [
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            "https://m.youtube.com/watch?app=desktop&v=aqz-KE-bpKQ",
+            "https://www.youtube.com/shorts/abc123",
+            "https://youtu.be/aqz-KE-bpKQ?si=x",
+            "https://vimeo.com/123456789",
+            "https://www.dailymotion.com/video/x8abcde",
+            "https://www.bilibili.com/video/BV1xx411c7mD/",
+            "https://www.twitch.tv/videos/1234567890",
+            "https://www.twitch.tv/someone/clip/FunnyName",
+            "https://www.tiktok.com/@someone/video/7123456789012345678",
+            "https://www.instagram.com/reel/Cabc/",
+            "https://www.instagram.com/p/Cabc/",
+            "https://www.facebook.com/reel/1234567890",
+            "https://www.facebook.com/someone/videos/1234567890",
+            "https://www.facebook.com/watch/?v=1234567890",
+            "https://x.com/someone/status/1234567890123456789",
+        ] {
+            assert!(is_video_page(page), "{page}");
+        }
+        for other in [
+            "https://www.youtube.com/",
+            "https://www.youtube.com/watch",
+            "https://www.youtube.com/@someone/videos",
+            "https://vimeo.com/features",
+            "https://www.facebook.com/someone",
+            "https://www.instagram.com/someone/",
+            "https://x.com/someone",
+            "https://notyoutube.com/watch?v=abc",
+            "https://example.com/video/abc",
+            "https://example.com/files/movie.mp4",
+            "not an address",
+        ] {
+            assert!(!is_video_page(other), "{other}");
+        }
+    }
 
     #[test]
     fn choices_from_formats() {
@@ -1115,7 +1631,8 @@ mod tests {
                 {"format_id": "18", "vcodec": "avc1", "acodec": "mp4a", "height": 360, "tbr": 500.0, "filesize": 5000}
             ]
         });
-        let info = parse_info(&v);
+        let mut lookup = Lookup { info: v, picks: HashMap::new() };
+        let info = parse_info(&lookup);
         let ids: Vec<_> = info.choices.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["best", "h1080", "h720", "h360", "audio"]);
         let get = |id: &str| info.choices.iter().find(|c| c.id == id).unwrap().size;
@@ -1123,6 +1640,66 @@ mod tests {
         assert_eq!(get("h360"), Some(5000), "muxed format stands alone");
         assert_eq!(get("best"), get("h1080"));
         assert_eq!(get("audio"), Some(1000));
+
+        // With yt-dlp's own choice known, the size is that choice's.
+        let pick = |formats: &[&str], ext: &str| Pick { formats: formats.iter().map(|f| f.to_string()).collect(), ext: Some(ext.into()) };
+        lookup.picks = HashMap::from([("best".into(), pick(&["136", "140"], "mp4")), ("h1080".into(), pick(&["137", "gone"], "mkv"))]);
+        let info = parse_info(&lookup);
+        let get = |id: &str| info.choices.iter().find(|c| c.id == id).unwrap();
+        assert_eq!((get("best").size, get("best").ext.as_deref()), (Some(21000), Some("mp4")));
+        assert_eq!((get("h1080").size, get("h1080").ext.as_deref()), (Some(51000), Some("mkv")), "a format of unknown size: the estimate stays");
+        assert_eq!(get("audio").ext.as_deref(), Some("mp3"), "converted whatever it was");
+    }
+
+    #[test]
+    fn a_site_that_has_had_enough_is_left_alone() {
+        let busy = friendly_error("ERROR: [site] 1: Unable to download webpage: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)");
+        assert!(busy.starts_with("The site") && !busy.contains("429"), "{busy}");
+        note_break("https://www.busy.example/v/1", &busy);
+        note_break("https://fine.example/v/1", "Video unavailable");
+        assert!(had_enough("https://www.busy.example/v/2") && !had_enough("https://fine.example/v/2"));
+        note_break("https://www.youtube-nocookie.com/embed/1", "Sign in to confirm you\u{2019}re not a bot.");
+        assert!(had_enough("https://youtu.be/2"), "YouTube under any of its names");
+    }
+
+    #[test]
+    fn youtube_is_asked_signed_out_first_other_sites_signed_in() {
+        let cookies = Some("c.txt");
+        let mut yt = Login::new("https://www.youtube.com/watch?v=x", &[], cookies);
+        assert!(!yt.signed_in && !yt.js(), "the quick way first");
+        assert!(!yt.try_other(SSL_EOF), "a dropped connection says nothing about cookies");
+        assert!(yt.try_other("[youtube] x: Sign in to confirm your age"));
+        assert!(yt.signed_in && yt.js());
+        assert!(!yt.try_other("[youtube] x: Private video"), "both ways tried");
+
+        let mut yt = Login::new("https://youtu.be/x", &[], None);
+        assert!(yt.try_other("[youtube] x: Requested format is not available") && !yt.signed_in && yt.js(), "no cookies: still once with a JavaScript runtime");
+
+        let mut yt = Login::after_check("https://youtu.be/x", true, true);
+        assert!(yt.signed_in && yt.js(), "a bot check a moment ago: signed in at once");
+        assert!(yt.try_other("[youtube] x: Video unavailable") && !yt.signed_in);
+        assert!(!Login::after_check("https://youtu.be/x", false, true).signed_in, "no cookies to sign in with");
+        assert!(is_bot_check("[youtube] x: Sign in to confirm you\u{2019}re not a bot. Use --cookies"));
+
+        let mut site = Login::new("https://notyoutube.com/v/1", &[], cookies);
+        assert!(site.signed_in && site.js());
+        assert!(!site.try_other("ERROR: Video unavailable"), "the site's answer");
+        assert!(site.try_other("HTTP Error 403: Forbidden") && !site.signed_in);
+        assert!(!site.try_other("HTTP Error 403: Forbidden"));
+        assert!(!Login::new("https://site.example/v", &[], None).try_other("HTTP Error 403: Forbidden"), "never signed in: nothing to change");
+    }
+
+    #[test]
+    fn the_helper_is_asked_for_the_formats_a_download_would_take() {
+        let picks = wanted_picks(true);
+        let of = |id: &str| picks.as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+        for (id, choice) in [("best", "best"), ("audio", "audio"), ("h{h}", "h720")] {
+            let args = format_args(choice, true);
+            let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args[i + 1].clone());
+            let fill = |v: &Value| v.as_str().map(|s| s.replace("{h}", "720"));
+            let p = of(id);
+            assert_eq!((fill(&p["format"]), fill(&p["sort"]), fill(&p["merge"])), (after("-f"), after("-S"), after("--merge-output-format")), "{choice}");
+        }
     }
 
     #[test]
@@ -1136,7 +1713,85 @@ mod tests {
 
     #[test]
     fn drm_errors_are_explained() {
-        assert!(friendly_error("ERROR: [Foo] 123: This video is DRM protected").contains("DRM-protected"));
+        let e = friendly_error("ERROR: [Foo] 123: This video is DRM protected");
+        assert!(is_locked(&e) && e == LOCKED);
+        assert!(!is_locked(&friendly_error("ERROR: [Foo] 123: Video unavailable")));
+    }
+
+    #[test]
+    fn sites_that_lock_their_films_are_known_by_address() {
+        for (url, site) in [
+            ("https://www.netflix.com/watch/80057281?trackId=1", Some("Netflix")),
+            ("https://www.primevideo.com/detail/0ABC", Some("Prime Video")),
+            ("https://www.amazon.in/gp/video/detail/B0ABC", Some("Prime Video")),
+            ("https://www.disneyplus.com/play/1", Some("Disney+")),
+            ("https://tv.apple.com/show/x", Some("Apple TV")),
+            ("https://www.amazon.in/dp/B0ABC", None),
+            ("https://www.apple.com/newsroom/", None),
+            ("https://notnetflix.com/watch/1", None),
+            ("https://www.climax.com/video/1", None),
+            ("https://www.youtube.com/watch?v=netflix.com", None),
+        ] {
+            assert_eq!(locked_site(url), site, "{url}");
+        }
+        let said = locked_message("Netflix");
+        assert!(is_locked(&said) && said.starts_with("Netflix"), "{said}");
+        assert_eq!(for_browser("https://x", &Err(said))["state"], "locked");
+        assert_eq!(for_browser("https://x", &Err("network down".into()))["state"], "failed");
+        assert_eq!(for_browser("https://x", &Ok((fake_info("A"), "https://x".into())))["state"], "ready");
+    }
+
+    #[test]
+    fn a_remembered_quality_the_video_lacks_gives_the_next_lower_one() {
+        let choice = |id: &str, height| Choice { id: id.into(), label: id.into(), height, size: None, approx: false, ext: None };
+        let info = VideoInfo { choices: vec![choice("best", Some(720)), choice("h720", Some(720)), choice("h360", Some(360)), choice("audio", None)], ..fake_info("A") };
+        let get = |id| choice_for(&info, id).map(|c| c.id.as_str());
+        assert_eq!(get("h720"), Some("h720"));
+        assert_eq!(get("h1080"), Some("h720"));
+        assert_eq!(get("h480"), Some("h360"));
+        assert_eq!(get("h144"), Some("best"), "nothing that small: what yt-dlp falls back to");
+        assert_eq!((get("best"), get("audio")), (Some("best"), Some("audio")));
+        assert_eq!(choice_for(&fake_info("no list"), "audio").map(|c| &c.id), None);
+    }
+
+    #[test]
+    fn a_title_becomes_a_file_name_that_fits() {
+        assert_eq!(file_name_for("  A: \"clip\"?  ", "mp4"), swoop_engine::sanitize_file_name("A: \"clip\"?.mp4"));
+        assert_eq!(file_name_for("", "mp4"), "video.mp4");
+        let long = file_name_for(&"x".repeat(400), "webm");
+        assert!(long.len() < 180 && long.ends_with(".webm"));
+        assert_eq!(file_ext("https://cdn/x/720.webm?sig=.mp4"), "webm");
+        assert_eq!(file_ext("https://cdn/x/4434.mp4/?v=1"), "mp4");
+        assert_eq!(file_ext("https://cdn/get?id=5"), "mp4");
+    }
+
+    #[test]
+    fn the_file_being_played_is_the_one_to_take() {
+        let file = |url: &str, size, playing| crate::capture::MediaStream { url: url.into(), kind: "file".into(), mime: None, size, playing };
+        let advert_first = [file("ad", Some(9_000_000), false), file("film", Some(2_000_000), true)];
+        assert_eq!(playing_file(&advert_first).map(|s| s.url.as_str()), Some("film"));
+        let unknown = [file("preview", Some(700_000), false), file("film", Some(90_000_000), false)];
+        assert_eq!(playing_file(&unknown).map(|s| s.url.as_str()), Some("film"), "the biggest");
+        let stream = [crate::capture::MediaStream { kind: "hls".into(), ..file("a.m3u8", None, true) }];
+        assert!(playing_file(&stream).is_none(), "a stream isn't a file");
+    }
+
+    #[test]
+    fn programs_are_found_where_winget_puts_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make = |p: &str| {
+            let p = tmp.path().join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"exe").unwrap();
+            p
+        };
+        assert_eq!(find_in_winget(tmp.path(), "ffmpeg.exe"), None, "no winget at all");
+        let inner = make("Packages/Gyan.FFmpeg_x/ffmpeg-9.1-full_build/bin/ffmpeg.exe");
+        assert_eq!(find_in_winget(tmp.path(), "ffmpeg.exe"), Some(inner));
+        let direct = make("Packages/yt-dlp.yt-dlp_x/yt-dlp.exe");
+        assert_eq!(find_in_winget(tmp.path(), "yt-dlp.exe"), Some(direct));
+        let link = make("Links/ffmpeg.exe");
+        assert_eq!(find_in_winget(tmp.path(), "ffmpeg.exe"), Some(link), "the link when there is one");
     }
 
     #[test]
@@ -1153,6 +1808,9 @@ mod tests {
         std::fs::write(dir.path().join("Clip.temp.mp4"), vec![0u8; 50]).unwrap();
         std::fs::write(dir.path().join("Clip (1).mp4"), vec![0u8; 999]).unwrap();
         assert_eq!(bytes_on_disk(dir.path(), "Clip"), 3250, "only this download's files");
+        std::fs::create_dir(dir.path().join("Clip.swoop")).unwrap();
+        std::fs::write(dir.path().join("Clip.swoop").join("137.mp4.part"), vec![0u8; 700]).unwrap();
+        assert_eq!(bytes_on_disk(dir.path(), "Clip"), 3950);
         assert!(free_space(dir.path()).is_some_and(|f| f > 0));
         assert!(free_space(&dir.path().join("not yet created").join("Video")).is_some(), "uses the nearest existing folder");
     }
@@ -1399,7 +2057,7 @@ ERROR: [PornHub] 64d4a599b042b: No video formats found!; please report this issu
     fn a_recent_lookup_is_handed_to_the_download() {
         let url = "https://lookup-reuse-test.example/video/1";
         assert!(SavedLookup::for_url(url).is_none(), "never looked up");
-        remember_lookup(url, br#"{"id":"1"}"#.to_vec());
+        remember_lookup(url, Lookup { info: serde_json::json!({"id": "1"}), picks: HashMap::new() });
         let saved = SavedLookup::for_url(url).expect("looked up just now");
         assert_eq!(std::fs::read(&saved.0).unwrap(), br#"{"id":"1"}"#);
         let path = saved.0.clone();
@@ -1471,7 +2129,7 @@ ERROR: [PornHub] 64d4a599b042b: No video formats found!; please report this issu
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let lookup = |cache: std::sync::Arc<InfoCache>, calls: std::sync::Arc<AtomicUsize>| async move {
             cache
-                .get_or_fetch("https://site/watch?v=1", || async {
+                .get_or_fetch("https://site/watch?v=1", &[], || async {
                     calls.fetch_add(1, Ordering::SeqCst);
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     Ok((fake_info("A"), "https://site/watch?v=1".to_string()))
@@ -1491,11 +2149,12 @@ ERROR: [PornHub] 64d4a599b042b: No video formats found!; please report this issu
     #[tokio::test]
     async fn cache_forgets_failures_and_expires() {
         let cache = InfoCache::new(std::time::Duration::from_millis(100));
-        let failed = cache.get_or_fetch("k", || async { Err("network down".to_string()) }).await;
+        let failed = cache.get_or_fetch("k", &[], || async { Err("network down".to_string()) }).await;
         assert!(failed.is_err());
         assert!(!cache.is_known("k"), "a failure must not stick");
-        let ok = cache.get_or_fetch("k", || async { Ok((fake_info("B"), "k".to_string())) }).await;
+        let ok = cache.get_or_fetch("k", &["https://cdn/a.m3u8".into()], || async { Ok((fake_info("B"), "k".to_string())) }).await;
         assert_eq!(ok.unwrap().0.title, "B");
+        assert!(cache.knew("k", "https://cdn/a.m3u8") && !cache.knew("k", "https://cdn/b.m3u8"), "a stream that's new since then is another video");
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         assert!(!cache.is_known("k"), "entries expire");
     }
@@ -1525,6 +2184,7 @@ ERROR: [PornHub] 64d4a599b042b: No video formats found!; please report this issu
             prefer_mp4: true,
             connections: 4,
             speed_limit_kbps: 0,
+            limiter: None,
             proxy: None,
         };
         let path = download(job, CancellationToken::new(), |_| {})
@@ -1541,7 +2201,7 @@ ERROR: [PornHub] 64d4a599b042b: No video formats found!; please report this issu
     #[ignore]
     async fn downloads_public_hls_stream() {
         let url = "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8";
-        let info = info(url, &[], None).await.unwrap();
+        let info = info(url, Access { prefer_mp4: true, ..Default::default() }).await.unwrap();
         // Ask for the smallest resolution the stream offers.
         let lowest = info.choices.iter().filter_map(|c| c.height).min().expect("stream lists resolutions");
         let choice = format!("h{lowest}");
@@ -1558,11 +2218,15 @@ ERROR: [PornHub] 64d4a599b042b: No video formats found!; please report this issu
             prefer_mp4: true,
             connections: 8,
             speed_limit_kbps: 0,
+            limiter: None,
             proxy: None,
         };
         let path = download(job, CancellationToken::new(), |p| {
             updates += 1;
-            last = p;
+            // Starting and joining it come without numbers.
+            if p.phase.is_none() {
+                last = p;
+            }
         })
         .await
         .unwrap()

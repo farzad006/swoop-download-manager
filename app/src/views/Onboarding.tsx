@@ -64,7 +64,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
 
           {step === 1 && (
             <div className="p-8">
-              <StepHead icon={FolderOpen} title="Where should downloads go?" text="You can change this any time in Settings." />
+              <StepHead icon={FolderOpen} title="Where should downloads go?" text="You can change this any time in Options." />
               <div className="mt-6 space-y-5">
                 <FolderInput value={s.downloadRoot} onChange={(v) => setS({ ...s, downloadRoot: v })} />
                 <div className="flex items-start gap-4 p-4 rounded-xl bg-surface-2 border border-line">
@@ -89,7 +89,7 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
               <div className="mt-5 max-h-[340px] overflow-auto -mx-1 px-1">
                 <BrowserList selected={selection} onCount={(c) => setConnected(c)} />
               </div>
-              <p className="text-[12px] text-faint mt-3">You can do this later from the sidebar or Settings.</p>
+              <p className="text-[12px] text-faint mt-3">You can do this later too: Help → Connect a browser.</p>
             </div>
           )}
 
@@ -97,9 +97,9 @@ export default function Onboarding({ onDone }: { onDone: () => void }) {
             <div className="p-8">
               <StepHead icon={Sparkles} title="You're all set!" text="Here's how to download things:" />
               <div className="mt-6 space-y-2.5">
-                <HowTo icon={Clipboard} title="Paste a link" text={<>Paste into the box at the top, or press <Kbd>Ctrl</Kbd> + <Kbd>V</Kbd> in the window.</>} />
+                <HowTo icon={Clipboard} title="Paste a link" text={<>Click <b>Add URL</b>, or press <Kbd>Ctrl</Kbd> + <Kbd>V</Kbd> in the window.</>} />
                 <HowTo icon={MousePointerClick} title="Click downloads in your browser" text={<>Swoop takes them over. Hold <Kbd>Alt</Kbd> while clicking to keep one in the browser.</>} />
-                <HowTo icon={Video} title="Download web videos" text="Use the blue “Download this video” button that appears on videos." />
+                <HowTo icon={Video} title="Download web videos" text="Use the “Download this video” button that appears on videos, and pick a quality." />
               </div>
             </div>
           )}

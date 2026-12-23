@@ -7,20 +7,19 @@
   </head>
   <body>
     <header>
+      <img src="/icon/32.png" alt="" width="20" height="20" />
       <strong>Swoop</strong>
-      <span id="status" class="status">Checking…</span>
+      <span id="status" class="status">Connecting…</span>
     </header>
-    <label class="row toggle">
-      <input type="checkbox" id="capture" />
-      <span>Take over browser downloads</span>
-    </label>
-    <button id="video" class="primary">Download video from this page</button>
-    <section>
-      <h2>Media detected on this tab</h2>
-      <ul id="media"></ul>
-      <p id="empty" class="muted">Nothing yet. Start playing a video.</p>
-    </section>
-    <p class="muted small">Hold <kbd>Alt</kbd> while clicking a link to let the browser download it.</p>
+    <main id="found"></main>
+    <button id="look" class="wide" hidden>Look for a video on this page</button>
+    <button id="links" class="wide">Download all links on this page…</button>
+    <p id="trouble" class="trouble" role="alert" hidden></p>
+    <footer>
+      <label><input type="checkbox" id="capture" /> Take over downloads from this browser</label>
+      <label id="quiet-row"><input type="checkbox" id="button" /> <span>Show the video button on this site</span></label>
+      <p>Hold <kbd>Alt</kbd> while clicking a link to let the browser download it.</p>
+    </footer>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

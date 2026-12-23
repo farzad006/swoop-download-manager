@@ -13,7 +13,7 @@ labels: bug
 2.
 
 **Details**
-- Swoop version (Settings → About):
+- Swoop version (Help → About Swoop):
 - Windows version:
 - Browser (if it's about the extension):
 - Download link or site (if you can share it):

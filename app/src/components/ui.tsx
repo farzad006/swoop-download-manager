@@ -1,6 +1,6 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { CheckCircle2, FolderOpen, Info, LucideIcon, TriangleAlert, X } from "lucide-react";
+import { Check as CheckIcon, CheckCircle2, FolderOpen, Info, LucideIcon, TriangleAlert, X } from "lucide-react";
 import type { Segment } from "../api";
 
 const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(" ");
@@ -24,7 +24,7 @@ const VARIANTS: Record<Variant, string> = {
 
 export function Button({ variant, size = "md", icon: Icon, primary, className, children, ...p }: BtnProps) {
   const v = variant ?? (primary ? "primary" : "secondary");
-  const sizes = { sm: "h-7 px-2.5 text-[12.5px] gap-1.5", md: "h-9 px-4 gap-2", lg: "h-11 px-5 text-[14.5px] gap-2" };
+  const sizes = { sm: "h-7 px-2.5 text-[12.5px] gap-1.5", md: "h-8 px-3.5 gap-2", lg: "h-10 px-5 text-[14px] gap-2" };
   return (
     <button
       {...p}
@@ -71,8 +71,8 @@ export function TextInput({ className, ...p }: React.InputHTMLAttributes<HTMLInp
     <input
       {...p}
       className={cx(
-        "h-9 px-3 rounded-lg border border-line-strong bg-surface text-fg outline-none placeholder:text-faint",
-        "focus:border-accent focus:ring-3 focus:ring-accent/15 transition-shadow",
+        "h-8 px-2.5 rounded-lg border border-line-strong bg-surface text-fg outline-none placeholder:text-faint",
+        "focus:border-accent focus:ring-2 focus:ring-accent/20 disabled:opacity-60",
         className,
       )}
     />
@@ -83,7 +83,7 @@ export function Select({ className, children, ...p }: React.SelectHTMLAttributes
   return (
     <select
       {...p}
-      className={cx("h-9 px-2.5 rounded-lg border border-line-strong bg-surface text-fg outline-none focus:border-accent cursor-pointer", className)}
+      className={cx("h-8 px-2 rounded-lg border border-line-strong bg-surface text-fg outline-none focus:border-accent cursor-pointer", className)}
     >
       {children}
     </select>
@@ -131,17 +131,6 @@ export function SettingRow({ title, description, children }: { title: string; de
   );
 }
 
-/** Stacked form field: label, control, optional hint. */
-export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: ReactNode }) {
-  return (
-    <label className="block">
-      <span className="block text-[12.5px] font-medium text-muted mb-1.5">{label}</span>
-      {children}
-      {hint && <span className="block text-[12px] text-faint mt-1">{hint}</span>}
-    </label>
-  );
-}
-
 export function FolderInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const browse = async () => {
     const dir = await open({ directory: true, defaultPath: value || undefined });
@@ -149,7 +138,7 @@ export function FolderInput({ value, onChange }: { value: string; onChange: (v: 
   };
   return (
     <div className="flex gap-2">
-      <div className="flex-1 min-w-0 flex items-center gap-2 h-9 px-3 rounded-lg border border-line-strong bg-surface-2">
+      <div className="flex-1 min-w-0 flex items-center gap-2 h-8 px-2.5 rounded-lg border border-line-strong bg-surface">
         <FolderOpen size={15} className="text-faint shrink-0" />
         <input className="flex-1 min-w-0 bg-transparent outline-none" value={value} onChange={(e) => onChange(e.target.value)} aria-label="Folder" />
       </div>
@@ -188,7 +177,7 @@ export function Modal({
       <div
         role="dialog"
         aria-label={title}
-        className="anim-pop-in bg-surface border border-line rounded-2xl shadow-[var(--shadow-pop)] max-h-full flex flex-col overflow-hidden"
+        className="anim-pop-in bg-surface border border-line-strong rounded-2xl shadow-[var(--shadow-pop)] max-h-full flex flex-col overflow-hidden"
         style={{ width }}
         onMouseDown={(e) => e.stopPropagation()}
       >
@@ -211,42 +200,27 @@ export function Modal({
   );
 }
 
-export function Badge({ tone = "muted", children, icon: Icon }: { tone?: "muted" | "accent" | "ok" | "warn" | "danger"; children: ReactNode; icon?: LucideIcon }) {
-  const tones = {
-    muted: "bg-sunken text-muted",
-    accent: "bg-accent-soft text-accent",
-    ok: "bg-ok-soft text-ok",
-    warn: "bg-warn-soft text-warn",
-    danger: "bg-danger-soft text-danger",
-  };
-  return (
-    <span className={cx("inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11.5px] font-medium whitespace-nowrap", tones[tone])}>
-      {Icon && <Icon size={12} strokeWidth={2.4} />}
-      {children}
-    </span>
-  );
-}
-
 export type Tone = "accent" | "ok" | "warn" | "danger" | "muted";
 
-export function ProgressBar({ value, tone = "accent", animated, height = 6 }: { value: number | null; tone?: Tone; animated?: boolean; height?: number }) {
+/** `null`: busy, but nobody knows how far. (Its steps aren't smoothed: that alone took half of what showing a download costs.) */
+export function ProgressBar({ value, tone = "accent", height = 6, square }: { value: number | null; tone?: Tone; height?: number; square?: boolean }) {
   const fill = { accent: "bg-accent", ok: "bg-ok", warn: "bg-amber-400", danger: "bg-danger", muted: "bg-faint" }[tone];
   return (
-    <div className="rounded-full bg-seg-empty overflow-hidden" style={{ height }} role="progressbar" aria-valuenow={value ?? undefined} aria-valuemin={0} aria-valuemax={100}>
+    <div className={cx("shrink-0 bg-seg-empty overflow-hidden", square ? "rounded-lg border border-line-strong" : "rounded-full")} style={{ height }} role="progressbar" aria-valuenow={value ?? undefined} aria-valuemin={0} aria-valuemax={100}>
       {value == null ? (
-        <div className={cx("h-full w-full opacity-70", fill, "bar-stripes")} />
+        <div className={cx("h-full opacity-70", fill, "bar-stripes")} style={{ width: "100%" }} />
       ) : (
-        <div className={cx("h-full rounded-full transition-[width] duration-500 ease-out", fill, animated && "bar-stripes")} style={{ width: `${Math.max(value, 1.5)}%` }} />
+        <div className={cx("h-full", !square && "rounded-full", fill)} style={{ width: `${value}%` }} />
       )}
     </div>
   );
 }
 
 /** Each connection's share of the file, filled as it downloads. */
-export function SegmentBar({ segments, total }: { segments: Segment[]; total: number | null }) {
-  if (!total || segments.length === 0) return <ProgressBar value={null} height={10} />;
+export function SegmentBar({ segments, total, idle }: { segments: Segment[]; total: number | null; idle?: boolean }) {
+  if (!total || segments.length === 0) return <ProgressBar value={idle ? 0 : null} height={12} square />;
   return (
-    <div className="relative h-2.5 shrink-0 rounded-full bg-seg-empty overflow-hidden" aria-label="Progress of each connection">
+    <div className="relative h-3 shrink-0 rounded-lg border border-line-strong bg-seg-empty overflow-hidden" aria-label="Progress of each connection">
       {segments.map((s, i) => {
         const end = Math.min(s.end, total);
         const left = (s.start / total) * 100;
@@ -268,25 +242,53 @@ export function Kbd({ children }: { children: ReactNode }) {
 }
 
 // ---------- dropdown menu ----------
-export type MenuItem = { label: string; icon?: LucideIcon; onClick: () => void; disabled?: boolean; danger?: boolean } | "separator";
+export type MenuItem =
+  | {
+      label: string;
+      icon?: LucideIcon;
+      onClick: () => void;
+      disabled?: boolean;
+      danger?: boolean;
+      /** Shown on the right, such as "Ctrl+V". */
+      keys?: string;
+      /** A setting that's on or off. */
+      checked?: boolean;
+      /** What a double click does. */
+      bold?: boolean;
+    }
+  | "separator";
 
 export function Menu({ items, onClose, anchor }: { items: MenuItem[]; onClose: () => void; anchor: { x: number; y: number } }) {
   const ref = useRef<HTMLDivElement>(null);
+  // The latest one, without listening anew each time the window is drawn.
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
-    const down = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && onClose();
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    setTimeout(() => window.addEventListener("mousedown", down));
+    // A button that opens a menu closes it itself.
+    const down = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && !(e.target as Element).closest?.("[aria-haspopup=menu]") && close.current();
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") return close.current();
+      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      const lines = [...ref.current!.querySelectorAll<HTMLButtonElement>("button:enabled")];
+      const at = lines.indexOf(document.activeElement as HTMLButtonElement);
+      lines[at < 0 && step < 0 ? lines.length - 1 : (at + step + lines.length) % lines.length]?.focus();
+    };
+    // Not for the click that opened it.
+    const soon = setTimeout(() => window.addEventListener("mousedown", down));
     window.addEventListener("keydown", key);
     return () => {
+      clearTimeout(soon);
       window.removeEventListener("mousedown", down);
       window.removeEventListener("keydown", key);
     };
-  }, [onClose]);
-  const h = items.reduce((s, i) => s + (i === "separator" ? 9 : 34), 12);
-  const top = Math.max(8, Math.min(anchor.y, window.innerHeight - h - 8));
-  const left = Math.max(8, Math.min(anchor.x, window.innerWidth - 248));
+  }, []);
+  const h = items.reduce((s, i) => s + (i === "separator" ? 9 : 28), 10);
+  const top = Math.max(4, Math.min(anchor.y, window.innerHeight - h - 4));
+  const left = Math.max(4, Math.min(anchor.x, window.innerWidth - 264));
   return (
-    <div ref={ref} role="menu" className="anim-pop-in fixed z-50 w-[240px] p-1.5 bg-surface border border-line rounded-xl shadow-[var(--shadow-pop)]" style={{ top, left }}>
+    <div ref={ref} role="menu" className="fixed z-50 w-[260px] p-1 bg-surface border border-line-strong rounded-xl shadow-[var(--shadow-pop)]" style={{ top, left }}>
       {items.map((it, i) =>
         it === "separator" ? (
           <div key={i} className="h-px bg-line my-1" />
@@ -300,12 +302,16 @@ export function Menu({ items, onClose, anchor }: { items: MenuItem[]; onClose: (
               it.onClick();
             }}
             className={cx(
-              "w-full flex items-center gap-2.5 h-[34px] px-2.5 rounded-lg text-left cursor-pointer disabled:opacity-40 disabled:cursor-default",
-              it.danger ? "text-danger hover:bg-danger-soft" : "hover:bg-hover",
+              "w-full flex items-center gap-2.5 h-7 px-2 rounded-lg text-left disabled:opacity-40",
+              it.danger ? "text-danger enabled:hover:bg-danger-soft" : "enabled:hover:bg-hover",
+              it.bold && "font-semibold",
             )}
           >
-            {it.icon && <it.icon size={16} className={it.danger ? "" : "text-muted"} />}
-            {it.label}
+            <span className="w-4 shrink-0 grid place-items-center">
+              {it.checked ? <CheckIcon size={15} /> : it.icon && <it.icon size={15} className={it.danger ? "" : "text-muted"} />}
+            </span>
+            <span className="flex-1 truncate">{it.label}</span>
+            {it.keys && <span className="text-[11.5px] text-faint">{it.keys}</span>}
           </button>
         ),
       )}

@@ -8,9 +8,10 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::background;
 use crate::browsers;
-use crate::capture::{self, MediaStream, Pending};
+use crate::capture::{self, MediaStream, Pending, VideoCapture};
 use crate::manager::Manager;
 use crate::model::{DownloadRecord, Kind, NewDownload, Queue, Settings};
+use crate::prompt::Decision;
 use crate::video::{self, VideoInfo};
 
 type Mgr<'a> = State<'a, Arc<Manager>>;
@@ -27,22 +28,71 @@ pub fn list_downloads(mgr: Mgr) -> Res<Vec<DownloadRecord>> {
 
 #[tauri::command]
 pub fn get_download(mgr: Mgr, id: i64) -> Res<Option<DownloadRecord>> {
-    mgr.db().get(id).map_err(err)
+    let rec = mgr.db().get(id).map_err(err)?;
+    Ok(rec.map(|d| DownloadRecord { hidden: mgr.is_hidden(d.id), ..d }))
 }
 
-#[tauri::command]
-pub fn add_download(mgr: Mgr, download: NewDownload, start: bool) -> Res<i64> {
-    mgr.add(download, start).map_err(err)
-}
-
+/// Links picked in the link grabber. Their names come from the addresses, so
+/// the server's own win; and one window per file would be too many.
 #[tauri::command]
 pub fn add_many(mgr: Mgr, downloads: Vec<NewDownload>, start: bool) -> Res<Vec<i64>> {
-    downloads.into_iter().map(|d| mgr.add(d, start).map_err(err)).collect()
+    let show = downloads.len() == 1;
+    downloads.into_iter().map(|d| mgr.add_as(d, true, start, show).map_err(err)).collect()
+}
+
+/// The answer to "Download file info". Returns the download this window goes
+/// on to show, or nothing when it can close.
+#[tauri::command]
+pub async fn decide_download(window: tauri::WebviewWindow, mgr: Mgr<'_>, token: String, decision: Decision) -> Res<Option<i64>> {
+    // Taken out first: a window closed from here on doesn't mean "cancel".
+    let asked = mgr.pending.lock().unwrap().remove(&token);
+    let Some(Pending::Download(capture::DownloadCapture { download_id: Some(id), .. })) = asked else {
+        return Err("This request has expired.".into());
+    };
+    let goes_on = decision.start && mgr.settings().show_progress_window;
+    if let Err(e) = mgr.decide(id, decision).await {
+        mgr.pending.lock().unwrap().insert(token, asked.expect("just matched"));
+        return Err(err(e));
+    }
+    if goes_on {
+        crate::windows::turn_into_progress(&window, id);
+    }
+    Ok(goes_on.then_some(id))
+}
+
+/// "More options" for a video that couldn't be downloaded: a window with every
+/// quality and file of its page. What's picked there takes its place.
+#[tauri::command]
+pub async fn video_options(mgr: Mgr<'_>, id: i64) -> Res<()> {
+    let rec = mgr.db().get(id).map_err(err)?.ok_or("This download is gone.")?;
+    let cap = VideoCapture { choice: Some("ask".into()), replaces: Some(id), ..mgr.capture_of(&rec) };
+    capture::capture(&mgr, Pending::Video(cap))
 }
 
 #[tauri::command]
 pub fn start_download(mgr: Mgr, id: i64) -> Res<()> {
     mgr.start(id, true).map_err(err)
+}
+
+/// A download's own window: how it's going, or where it went.
+#[tauri::command]
+pub async fn show_download(app: AppHandle, mgr: Mgr<'_>, id: i64) -> Res<()> {
+    let rec = mgr.db().get(id).map_err(err)?.ok_or("This download is gone.")?;
+    let open = if rec.status == swoop_engine::Status::Completed { crate::windows::open_finished } else { crate::windows::open_progress };
+    open(&app, id).map_err(err)
+}
+
+/// The web page a download came from, in the default browser.
+#[tauri::command]
+pub fn open_page(app: AppHandle, mgr: Mgr, id: i64) -> Res<()> {
+    let rec = mgr.db().get(id).map_err(err)?.ok_or("This download is gone.")?;
+    let page = rec.page_url.filter(|p| url::Url::parse(p).is_ok_and(|u| matches!(u.scheme(), "http" | "https")));
+    app.opener().open_url(page.ok_or("Swoop doesn't know which page this came from.")?, None::<&str>).map_err(err)
+}
+
+#[tauri::command]
+pub fn quit(app: AppHandle, mgr: Mgr) {
+    crate::quit_gracefully(app, mgr.inner().clone());
 }
 
 #[tauri::command]
@@ -95,33 +145,6 @@ pub fn open_folder(app: AppHandle, mgr: Mgr, id: i64) -> Res<()> {
         let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
         app.opener().open_path(dir.to_string_lossy(), None::<&str>).map_err(err)
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProbeResult {
-    pub file_name: String,
-    pub size: Option<u64>,
-    pub resumable: bool,
-    pub content_type: Option<String>,
-    pub final_url: String,
-    pub category: String,
-    pub dest_dir: String,
-}
-
-#[tauri::command]
-pub async fn probe_url(mgr: Mgr<'_>, url: String, headers: Vec<(String, String)>) -> Res<ProbeResult> {
-    let p = capture::probe_refused(&mgr, &url, &headers).await?;
-    let (category, dir) = mgr.placement_for(&p.file_name);
-    Ok(ProbeResult {
-        file_name: p.file_name,
-        size: p.size,
-        resumable: p.resumable,
-        content_type: p.content_type,
-        final_url: p.final_url,
-        category,
-        dest_dir: dir.to_string_lossy().into_owned(),
-    })
 }
 
 #[derive(Serialize)]
@@ -200,8 +223,7 @@ pub fn get_pending(mgr: Mgr, token: String) -> Res<Pending> {
 
 #[tauri::command]
 pub fn close_pending(mgr: Mgr, token: String) {
-    mgr.pending.lock().unwrap().remove(&token);
-    let _ = std::fs::remove_file(mgr.data_dir.join("cookies").join(format!("{token}.txt")));
+    mgr.dismiss(&token);
 }
 
 #[derive(Serialize)]
@@ -250,7 +272,7 @@ pub async fn video_info(mgr: Mgr<'_>, token: String) -> Res<VideoInfoResult> {
 pub fn add_video(
     mgr: Mgr,
     token: String,
-    source_url: String,
+    source_url: Option<String>,
     choice: String,
     file_name: String,
     dest_dir: String,
@@ -269,25 +291,25 @@ pub fn add_video(
             .flatten()
     };
     let category = if choice == "audio" { "Music" } else { "Video" };
-    mgr.add(
-        NewDownload {
-            url: source_url,
-            page_url: Some(cap.page_url.clone()),
-            file_name: swoop_engine::sanitize_file_name(&file_name),
-            dest_dir,
-            category: category.into(),
-            size: None,
-            headers: cap.headers(),
-            kind: Kind::Video,
-            video_format: Some(choice),
-            cookies_file,
-            queue_id,
-            description: cap.title.unwrap_or_default(),
-            resumable: true,
-        },
-        start,
-    )
-    .map_err(err)
+    let known = mgr.video_cache.peek(&cap.page_url);
+    // Not looked up yet: that's the download's first step (see `run_captured`).
+    let to_find = source_url.is_none();
+    let new = NewDownload {
+        url: source_url.unwrap_or_else(|| cap.page_url.clone()),
+        page_url: Some(cap.page_url.clone()),
+        file_name: swoop_engine::sanitize_file_name(&file_name),
+        dest_dir,
+        category: category.into(),
+        size: known.and_then(|(info, _)| video::choice_for(&info, &choice).and_then(|c| c.size)),
+        headers: cap.headers(),
+        kind: Kind::Video,
+        video_format: Some(choice),
+        cookies_file,
+        queue_id,
+        description: cap.title.clone().unwrap_or_default(),
+        resumable: true,
+    };
+    mgr.add_captured(new, cap, to_find, start).map_err(err)
 }
 
 /// Downloads a sniffed media file directly with the segmented engine.
@@ -300,6 +322,10 @@ pub fn add_stream_direct(mgr: Mgr, token: String, url: String, file_name: String
     }
     let file_name = swoop_engine::sanitize_file_name(&file_name);
     let (category, _) = mgr.placement_for(&file_name);
+    if let Some(old) = cap.replaces {
+        let _ = mgr.delete(old, true);
+    }
+    let size = cap.streams.iter().find(|s| s.url == url).and_then(|s| s.size);
     mgr.add(
         NewDownload {
             url,
@@ -307,7 +333,7 @@ pub fn add_stream_direct(mgr: Mgr, token: String, url: String, file_name: String
             file_name,
             dest_dir,
             category,
-            size: None,
+            size,
             headers,
             kind: Kind::Http,
             video_format: None,
@@ -363,20 +389,24 @@ pub fn tool_status(app: AppHandle) -> ToolStatus {
     }
 }
 
-#[tauri::command]
-pub fn show_main(app: AppHandle) {
-    crate::windows::show_main(&app);
-}
-
-/// Simulates a capture from the browser, for the "Add URL" flow and testing.
+/// "Add URL": the address of a file or of a page with a video, a numbered
+/// series (`…/img[001-120].jpg`), or several of them, a line each. More than
+/// one are picked from in the link grabber.
 #[tauri::command]
 pub async fn capture_url(mgr: Mgr<'_>, url: String) -> Res<()> {
-    // `…/img[001-120].jpg`: one download per number, picked in the link grabber.
-    if let Some(urls) = capture::expand_batch(url.trim()) {
-        let page_url = url::Url::parse(&urls[0]).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default();
+    let typed: Vec<&str> = url.split_whitespace().collect();
+    let urls: Vec<String> = typed.iter().flat_map(|u| capture::expand_batch(u).unwrap_or_else(|| vec![u.to_string()])).take(capture::BATCH_LIMIT).collect();
+    if urls.len() > 1 {
+        let origin = |u: &String| url::Url::parse(u).map(|u| format!("{}/", u.origin().ascii_serialization())).unwrap_or_default();
+        let site = origin(&urls[0]);
+        // Files of different sites have no page in common.
+        let page_url = if urls.iter().all(|u| origin(u) == site) { site } else { String::new() };
         let links = urls.into_iter().map(|url| capture::Link { url, text: String::new() }).collect();
-        capture::capture(&mgr, Pending::Links(capture::LinksCapture { page_url, links, cookies: None, user_agent: None })).await;
-        return Ok(());
+        return capture::capture(&mgr, Pending::Links(capture::LinksCapture { page_url, typed: true, links, cookies: None, user_agent: None }));
+    }
+    let url = urls.into_iter().next().ok_or("There's no address to download.")?;
+    if video::is_video_page(&url) || video::locked_site(&url).is_some() {
+        return find_videos(mgr, url).await;
     }
     let d = capture::DownloadCapture {
         url,
@@ -388,9 +418,19 @@ pub async fn capture_url(mgr: Mgr<'_>, url: String) -> Res<()> {
         file_size: None,
         mime: None,
         force_dialog: true,
+        copied: false,
+        download_id: None,
     };
-    capture::capture(&mgr, Pending::Download(d)).await;
-    Ok(())
+    capture::capture(&mgr, Pending::Download(d))
+}
+
+/// The window with every quality and file of the videos on a page.
+#[tauri::command]
+pub async fn find_videos(mgr: Mgr<'_>, url: String) -> Res<()> {
+    let cap = VideoCapture { page_url: url, choice: Some("ask".into()), wanted: true, ..Default::default() };
+    // Look right away; the window asks for the same when it's there.
+    mgr.prefetch_video(cap.clone());
+    capture::capture(&mgr, Pending::Video(cap))
 }
 
 #[derive(Serialize)]

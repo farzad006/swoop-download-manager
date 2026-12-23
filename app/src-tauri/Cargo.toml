@@ -1,6 +1,6 @@
 [package]
 name = "swoop"
-version = "1.0.23"
+version = "1.1.0"
 description = "Swoop download manager by Ali Studio"
 authors = ["Ali Studio"]
 edition.workspace = true

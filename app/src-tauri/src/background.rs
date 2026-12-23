@@ -70,10 +70,29 @@ pub async fn clipboard_monitor(mgr: Arc<Manager>) {
                 file_size: None,
                 mime: None,
                 force_dialog: true,
+                copied: true,
+                download_id: None,
             };
-            capture(&mgr, Pending::Download(d)).await;
+            let _ = capture(&mgr, Pending::Download(d));
         }
     }
+}
+
+/// Gets yt-dlp ready for the first video, and keeps it up to date: a while
+/// after the start, when no video is being looked up or downloaded (Windows
+/// can't replace files that are in use).
+pub async fn video_tools(mgr: Arc<Manager>, stamp: PathBuf) {
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    crate::worker::warm_up().await;
+    if !mgr.settings().update_ytdlp {
+        return;
+    }
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    while mgr.videos_busy() {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+    crate::video::update_ytdlp(stamp).await;
+    crate::worker::warm_up().await;
 }
 
 pub const HOST_NAME: &str = "com.alistudio.swoop.host";

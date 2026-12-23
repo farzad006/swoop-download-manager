@@ -4,13 +4,16 @@ mod capture;
 mod categories;
 mod commands;
 mod db;
+mod fetch;
 mod hls;
 mod ipc;
 mod manager;
 mod model;
 mod notify;
+mod prompt;
 mod video;
 mod windows;
+mod worker;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,10 +59,13 @@ fn create_tray(app: &AppHandle) -> tauri::Result<()> {
 
 /// Pauses transfers so their progress is saved, then exits.
 pub fn quit_gracefully(app: AppHandle, mgr: Arc<Manager>) {
+    // Hangs up first: a download clicked from here on starts a new Swoop
+    // instead of getting lost with this one.
+    mgr.closing.cancel();
     tauri::async_runtime::spawn(async move {
         mgr.pause_all();
         for _ in 0..30 {
-            if mgr.list().map(|l| l.iter().all(|d| !mgr.is_active(d.id))).unwrap_or(true) {
+            if !mgr.anything_active() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -113,24 +119,22 @@ pub fn run() {
                 None => app.path().app_data_dir()?,
             };
             migrate_from_ouridm(&data_dir);
+            worker::set_home(&data_dir);
             let mgr = Manager::new(app.handle().clone(), data_dir.clone())?;
             app.manage(mgr.clone());
+            mgr.clear_undecided();
+            // The browser may be waiting for this very start: listen first.
+            tauri::async_runtime::spawn(ipc::serve(mgr.clone()));
+            // A loaded window kept ready, so that any pop-up opens instantly.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move { windows::warm_spare(&handle) });
             if let Err(e) = background::register_native_host(&data_dir) {
                 log::warn!("browser integration not registered: {e}");
             }
             create_tray(app.handle())?;
-            tauri::async_runtime::spawn(ipc::serve(mgr.clone()));
             tauri::async_runtime::spawn(background::scheduler(mgr.clone()));
             tauri::async_runtime::spawn(background::clipboard_monitor(mgr.clone()));
-            if mgr.settings().update_ytdlp {
-                tauri::async_runtime::spawn(video::update_ytdlp(data_dir.join("yt-dlp-updated")));
-            }
-            // Keep a loaded window ready so dialogs (video qualities, file info) open instantly.
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                windows::warm_spare(&handle);
-            });
+            tauri::async_runtime::spawn(background::video_tools(mgr.clone(), data_dir.join("yt-dlp-updated")));
             // The first-run welcome lives in the main window, so show it even for background starts.
             if !background_start || !mgr.settings().onboarded {
                 windows::show_main(app.handle());
@@ -151,21 +155,30 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|w, e| {
-            if let WindowEvent::CloseRequested { api, .. } = e {
-                if w.label() == "main" {
-                    // Closing the main window keeps Swoop running in the tray, like IDM.
-                    api.prevent_close();
-                    let _ = w.hide();
+        .on_window_event(|w, e| match e {
+            // Closing the main window keeps Swoop running in the tray, like IDM.
+            WindowEvent::CloseRequested { api, .. } if w.label() == "main" => {
+                api.prevent_close();
+                let _ = w.hide();
+            }
+            WindowEvent::Destroyed => {
+                let mgr = w.state::<Arc<Manager>>().inner().clone();
+                if let Some(dialog) = windows::closed(w.label()) {
+                    mgr.dismiss(&dialog);
                 }
             }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_downloads,
             commands::get_download,
-            commands::add_download,
             commands::add_many,
+            commands::decide_download,
+            commands::video_options,
             commands::start_download,
+            commands::show_download,
+            commands::open_page,
+            commands::quit,
             commands::pause_download,
             commands::pause_all,
             commands::delete_download,
@@ -173,7 +186,6 @@ pub fn run() {
             commands::refresh_address,
             commands::open_file,
             commands::open_folder,
-            commands::probe_url,
             commands::placement_for,
             commands::get_settings,
             commands::save_settings,
@@ -189,8 +201,8 @@ pub fn run() {
             commands::add_video,
             commands::add_stream_direct,
             commands::tool_status,
-            commands::show_main,
             commands::capture_url,
+            commands::find_videos,
             commands::list_browsers,
             commands::open_browser_setup,
             commands::reveal_extension,

@@ -1,173 +1,234 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { AlertCircle, CheckCircle2, ChevronDown, ExternalLink, FolderOpen, Pause, Play, Wrench } from "lucide-react";
-import { api, describeError, Download, fmtBytes, fmtEtaFriendly, fmtSpeed, joinPath, percent, Progress as P } from "../api";
-import { FileTile } from "../categories";
-import { Button, ProgressBar, SegmentBar } from "../components/ui";
+import { LogicalSize } from "@tauri-apps/api/window";
+import { CircleCheck, ExternalLink, FolderOpen, ListVideo, Pause, Play, RotateCcw } from "lucide-react";
+import { api, describeError, Download, fmtBytes, fmtEta, fmtSpeed, joinPath, percent, phaseText, Progress as P, Settings, thisWindow } from "../api";
+import { FileIcon } from "../categories";
+import { useStored } from "../components/DownloadTable";
+import { FixSteps, isLink, useNewLink } from "../components/FixLink";
+import { useEndShown } from "../components/SaveAs";
+import { Button, Check, ProgressBar, SegmentBar } from "../components/ui";
 
-/** Per-download window: big progress, speed, time left; becomes "Download complete". */
-export default function Progress({ id }: { id: number }) {
+/** Must match PROGRESS in windows.rs. */
+const WIDTH = 560;
+const HEIGHT = { details: 430, short: 268, complete: 316 };
+
+/** A download's own window: how it goes, and in the end where it is. `finished`: it was done before this opened ("Properties"). */
+export default function Progress({ id, finished }: { id: number; finished: boolean }) {
   const [d, setD] = useState<Download | null>(null);
   const [p, setP] = useState<P | null>(null);
-  const [details, setDetails] = useState(false);
-  const [showComplete, setShowComplete] = useState(true);
-  const win = getCurrentWindow();
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [details, setDetails] = useStored("details", true);
+  const [trouble, setTrouble] = useState<string | null>(null);
+  const win = thisWindow();
 
   useEffect(() => {
-    api.settings().then((s) => setShowComplete(s.showCompleteDialog));
+    api.settings().then(setSettings);
     const un = [
       listen<P>("progress", (e) => e.payload.id === id && setP(e.payload)),
       listen<Download>("download-updated", (e) => e.payload.id === id && setD(e.payload)),
       listen<number>("download-removed", (e) => e.payload === id && win.close()),
     ];
-    // Read the download only once listening: a quick download can finish while
+    // Read the download only once listening: a quick one can finish while
     // this window loads, and its "done" event must not fall in between.
-    Promise.all(un).then(() => api.get(id).then(setD));
+    Promise.all(un).then(() => api.get(id).then((d) => (d ? setD(d) : win.close())));
     return () => un.forEach((x) => x.then((f) => f()));
   }, [id, win]);
 
-  // The record decides whether it's still running (see Main's `effective`).
+  // The record decides whether it's running: it's updated last when a
+  // transfer ends. A late progress event must not leave this window at 96%.
   const running = d?.status === "downloading";
-  const status = running && p?.status === "probing" ? "probing" : d?.status;
-
-  // Safety net while running: re-read the record now and then, so a missed
-  // update can't leave the window stuck at 96%.
+  const status = d?.status;
   useEffect(() => {
     if (!running) return;
     const t = window.setInterval(() => api.get(id).then((r) => r && r.status !== "downloading" && setD(r)), 2000);
     return () => window.clearInterval(t);
   }, [id, running]);
   useEffect(() => {
-    if (status === "completed" && !showComplete) win.close();
-  }, [status, showComplete, win]);
+    if (status === "completed" && settings && !settings.showCompleteDialog && !finished) win.close();
+  }, [status, settings, finished, win]);
+
+  const failed = status === "failed";
+  const fixable = failed && d?.kind === "http" && describeError(d.error).action === "fix-link";
+  const height = status === "completed" ? HEIGHT.complete : fixable || (details && !failed) ? HEIGHT.details : HEIGHT.short;
+  useEffect(() => {
+    if (d) win.setSize(new LogicalSize(WIDTH, height)).catch(() => {});
+  }, [!d, height]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const live = running ? p : null;
   const downloaded = live?.downloaded ?? d?.downloaded ?? 0;
   const total = live?.total ?? d?.size ?? null;
   const pc = percent(downloaded, total);
+  const connecting = running && (!p || p.status === "probing");
   useEffect(() => {
-    if (d) win.setTitle(status === "completed" ? "Download complete" : pc != null ? `${pc.toFixed(0)}% · ${d.fileName}` : d.fileName).catch(() => {});
-  }, [d, pc, status, win]);
+    if (d) win.setTitle(status === "completed" ? "Download complete" : pc != null ? `${pc.toFixed(0)}% ${d.fileName}` : d.fileName).catch(() => {});
+  }, [d, pc?.toFixed(0), status, win]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!d) return null;
+  if (!d) return <div className="h-full bg-bg" />;
+  const act = (f: () => Promise<unknown>) => () => f().catch((e) => setTrouble(String(e)));
+  if (status === "completed") return <Complete d={d} />;
 
-  if (status === "completed") {
-    return (
-      <div className="h-full flex flex-col bg-surface anim-fade-up">
-        <div className="flex-1 flex flex-col items-center justify-center text-center px-8">
-          <div className="size-16 rounded-full bg-ok-soft text-ok grid place-items-center mb-4">
-            <CheckCircle2 size={34} />
-          </div>
-          <div className="text-[18px] font-semibold font-[family-name:var(--font-display)]">Download complete</div>
-          <div className="mt-1 font-medium truncate max-w-full" title={d.fileName}>{d.fileName}</div>
-          <div className="text-muted text-[12.5px] mt-0.5 truncate max-w-full" title={joinPath(d.destDir, d.fileName)}>
-            {fmtBytes(d.size)} · {d.destDir}
-          </div>
-        </div>
-        <div className="flex gap-2 px-6 py-4 border-t border-line bg-surface-2">
-          <Button variant="ghost" onClick={() => win.close()}>Close</Button>
-          <div className="ml-auto flex gap-2">
-            <Button icon={FolderOpen} onClick={() => api.openFolder(id)}>Show in folder</Button>
-            <Button variant="primary" icon={ExternalLink} autoFocus onClick={() => api.openFile(id).then(() => win.close())}>Open</Button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const err = status === "failed" ? describeError(p?.error ?? d.error) : null;
-  const headline =
-    status === "failed"
-      ? err!.text
-      : status === "probing"
-        ? "Connecting…"
-        : running && p?.phase
-          ? "Finishing up (joining audio and video)…"
-          : running
-            ? fmtEtaFriendly(p?.etaSecs) || "Downloading…"
-            : status === "queued"
-              ? "Waiting in the queue"
-              : "Paused";
+  const err = failed ? describeError(d.error) : null;
+  const says = failed
+    ? err!.text
+    : running
+      ? p?.phase
+        ? phaseText(p.phase)
+        : connecting
+          ? "Connecting…"
+          : "Receiving data…"
+      : status === "queued"
+        ? d.queueId != null
+          ? "Waiting in the queue"
+          : "Waiting for other downloads to finish"
+        : "Stopped";
+  const receiving = running && !connecting && !p?.phase;
+  const segments = live?.segments ?? [];
 
   return (
-    <div className="h-full flex flex-col bg-surface">
-      <div className="flex items-center gap-3.5 px-6 pt-5">
-        <FileTile categoryKey={d.category} size={44} />
-        <div className="min-w-0 flex-1">
-          <div className="font-semibold truncate" title={d.fileName}>{d.fileName}</div>
-          <div className="text-muted text-[12.5px] truncate" title={d.url}>{new URL(d.url).hostname}</div>
+    <div className="h-full flex flex-col bg-bg px-3 pt-3 pb-2.5 gap-2.5" onKeyDown={(e) => e.key === "Escape" && win.close()}>
+      <div className="bg-surface border border-line-strong rounded-xl px-3 py-2">
+        <div className="flex items-center gap-2 pb-1.5 mb-1.5 border-b border-line">
+          <FileIcon categoryKey={d.category} />
+          <span className="font-semibold truncate flex-1" title={d.fileName}>{d.fileName}</span>
         </div>
+        <dl className="grid grid-cols-[130px_1fr] gap-y-[3px]">
+          <Line label="Status" className={failed ? "text-danger font-medium whitespace-normal" : running ? "text-accent" : "text-warn"}>{says}</Line>
+          <Line label="File size">{fmtBytes(total) || (receiving ? "The site doesn't say" : "")}</Line>
+          <Line label="Downloaded">{fmtBytes(downloaded)}{pc != null && ` (${pc.toFixed(2)}%)`}</Line>
+          {!failed && <Line label="Transfer rate">{receiving && fmtSpeed(p?.speed ?? 0)}</Line>}
+          {!failed && <Line label="Time left">{receiving && fmtEta(p?.etaSecs)}</Line>}
+          <Line label="Can be resumed">{d.kind === "video" || d.resumable ? "Yes" : connecting ? "" : "No"}</Line>
+        </dl>
+      </div>
+      <ProgressBar value={connecting || (running && p?.phase) ? null : (pc ?? (running ? null : 0))} height={16} tone={failed ? "danger" : running ? "accent" : "warn"} square />
+
+      <div className="flex items-center gap-2">
+        {!failed && (
+          <Button size="sm" aria-expanded={details} onClick={() => setDetails(!details)}>{details ? "<< Hide details" : "Show details >>"}</Button>
+        )}
+        <span className="flex-1 truncate text-danger">{trouble}</span>
+        {running ? (
+          <Button className="w-[92px]" icon={Pause} onClick={act(() => api.pause(id))}>Pause</Button>
+        ) : (
+          <>
+            {failed && d.kind === "video" && <Button icon={ListVideo} onClick={act(() => api.videoOptions(id))}>More options…</Button>}
+            {!fixable && (
+              <Button variant="primary" icon={failed ? RotateCcw : Play} autoFocus onClick={act(() => api.start(id))}>{failed ? "Try again" : status === "queued" ? "Start now" : "Resume"}</Button>
+            )}
+          </>
+        )}
+        <Button
+          className="w-[84px]"
+          title={running ? "Stops the download. It stays in the list, to resume later." : undefined}
+          onClick={act(async () => {
+            if (running) await api.pause(id);
+            await win.close();
+          })}
+        >
+          {running ? "Cancel" : "Close"}
+        </Button>
       </div>
 
-      <div className="px-6 pt-5">
-        <div className="flex items-end justify-between mb-2">
-          <div className={`text-[15px] font-medium ${status === "failed" ? "text-danger" : ""}`}>
-            {status === "failed" && <AlertCircle size={16} className="inline -mt-0.5 mr-1.5" />}
-            {headline}
-          </div>
-          {pc != null && <div className="text-[26px] font-semibold tabular-nums leading-none font-[family-name:var(--font-display)]">{pc.toFixed(0)}<span className="text-[15px] text-muted">%</span></div>}
-        </div>
-        <ProgressBar value={status === "probing" ? null : pc} height={10} tone={status === "failed" ? "danger" : running ? "accent" : "warn"} animated={running && pc != null} />
-        <div className="grid grid-cols-3 gap-3 mt-4">
-          <Stat label="Downloaded" value={`${fmtBytes(downloaded) || "0 B"}${total ? ` of ${fmtBytes(total)}` : ""}`} />
-          <Stat label="Speed" value={running ? fmtSpeed(p?.speed ?? 0) || "—" : "—"} />
-          <Stat label="Can resume" value={d.kind === "video" || d.resumable ? "Yes" : "No"} />
-        </div>
-      </div>
-
-      {d.kind === "http" && (
-        <div className="px-6 pt-3 min-h-0 flex-1 flex flex-col">
-          <button className="flex items-center gap-1 text-muted hover:text-fg text-[12.5px] cursor-pointer self-start" onClick={() => setDetails(!details)} aria-expanded={details}>
-            <ChevronDown size={14} className={`transition-transform ${details ? "rotate-180" : ""}`} />
-            {details ? "Hide connections" : `Show connections (${p?.connections ?? 0} active)`}
-          </button>
-          {details && (
-            <div className="mt-2 space-y-2 min-h-0 flex flex-col anim-fade-up">
-              <SegmentBar segments={p?.segments ?? []} total={total} />
-              <div className="min-h-0 max-h-[92px] overflow-auto rounded-lg border border-line text-[12px]">
-                {(p?.segments ?? []).map((s, i) => (
-                  <div key={i} className="flex gap-3 px-3 h-7 items-center odd:bg-surface-2">
-                    <span className="text-faint w-5">{i + 1}</span>
-                    <span className="tabular-nums flex-1">{fmtBytes(s.pos - s.start)} of {fmtBytes(s.end - s.start)}</span>
-                    <span className="text-muted">{s.pos >= s.end ? "Done" : running ? "Receiving" : "Waiting"}</span>
-                  </div>
-                ))}
-              </div>
+      {fixable && <Fix d={d} onError={setTrouble} />}
+      {failed && err?.action === "settings" && <p className="text-muted">Options → Videos shows how to get it.</p>}
+      {!failed && details && (
+        <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+          <div className="text-[12px] text-muted">Progress of each connection</div>
+          <SegmentBar segments={segments} total={total} idle={!running} />
+          <div className="flex-1 min-h-0 overflow-auto bg-surface border border-line-strong rounded-xl text-[12px]">
+            <div className="sticky top-0 grid grid-cols-[44px_130px_1fr] px-2.5 h-6 items-center bg-surface-2 border-b border-line text-muted">
+              <span>N.</span>
+              <span>Downloaded</span>
+              <span>Info</span>
             </div>
-          )}
+            {receiving && d.kind === "video" && segments.length === 0 && <p className="px-2.5 py-2 text-muted">The video tool (yt-dlp) fetches this one, and doesn't say how many connections it uses.</p>}
+            {segments.map((s, i) => (
+              <div key={i} className="grid grid-cols-[44px_130px_1fr] px-2.5 h-[21px] items-center tabular-nums">
+                <span className="text-faint">{i + 1}</span>
+                <span>{fmtBytes(s.pos - s.start)}</span>
+                <span className="text-muted">{s.pos >= s.end ? "Finished" : "Receiving data…"}</span>
+              </div>
+            ))}
+          </div>
         </div>
       )}
-
-      <div className="mt-auto flex gap-2 px-6 py-4 border-t border-line bg-surface-2">
-        <Button
-          variant="ghost"
-          onClick={() => {
-            if (running) api.pause(id);
-            win.close();
-          }}
-        >
-          {running ? "Stop and close" : "Close"}
-        </Button>
-        <div className="ml-auto">
-          {running ? (
-            <Button variant="primary" icon={Pause} onClick={() => api.pause(id)}>Pause</Button>
-          ) : err?.action === "fix-link" ? (
-            <Button variant="primary" icon={Wrench} onClick={() => api.showMain().then(() => win.close())}>Fix in Swoop</Button>
-          ) : (
-            <Button variant="primary" icon={Play} onClick={() => api.start(id)}>{status === "failed" ? "Try again" : "Resume"}</Button>
-          )}
-        </div>
-      </div>
     </div>
   );
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Line({ label, className, children }: { label: string; className?: string; children?: React.ReactNode }) {
   return (
-    <div className="rounded-xl bg-surface-2 border border-line px-3 py-2">
-      <div className="text-[11.5px] text-faint">{label}</div>
-      <div className="font-medium tabular-nums truncate">{value}</div>
+    <>
+      <dt className="text-muted">{label}</dt>
+      <dd className={`tabular-nums truncate min-h-[18px] ${className ?? ""}`}>{children}</dd>
+    </>
+  );
+}
+
+/** The link expired: get a new one and carry on. */
+function Fix({ d, onError }: { d: Download; onError: (e: string) => void }) {
+  const [url, setUrl] = useNewLink(d);
+  const go = async () => {
+    try {
+      await api.refreshAddress(d.id, url.trim());
+      await api.start(d.id);
+    } catch (e) {
+      onError(String(e));
+    }
+  };
+  return (
+    <div className="bg-surface border border-line-strong rounded-xl px-3 py-2.5">
+      <div className="font-semibold mb-1.5">Get a new link; what's downloaded is kept</div>
+      <FixSteps item={d} url={url} onUrl={setUrl} onError={onError} />
+      <Button variant="primary" className="mt-2.5" disabled={!isLink(url.trim())} onClick={go}>Use it and resume</Button>
+    </div>
+  );
+}
+
+function Complete({ d }: { d: Download }) {
+  const win = thisWindow();
+  const [trouble, setTrouble] = useState<string | null>(null);
+  // For the next download: this window stays, so that the file can be opened.
+  const [hide, setHide] = useState(false);
+  const setNext = (hide: boolean) => {
+    setHide(hide);
+    api.settings().then((s) => api.saveSettings({ ...s, showCompleteDialog: !hide })).catch((e) => setTrouble(String(e)));
+  };
+  useEffect(() => void api.settings().then((s) => setHide(!s.showCompleteDialog)), []);
+  const act = (f: () => Promise<unknown>) => () => f().then(() => win.close(), (e) => setTrouble(String(e)));
+  const path = joinPath(d.destDir, d.fileName);
+  const pathBox = useEndShown(path);
+  const box = "w-full h-8 px-2.5 rounded-lg border border-line-strong bg-surface outline-none select-text";
+  return (
+    <div className="h-full flex flex-col bg-bg px-4 pt-4 pb-3" onKeyDown={(e) => e.key === "Escape" && win.close()}>
+      <div className="flex items-center gap-3">
+        <span className="size-11 shrink-0 rounded-full bg-ok-soft text-ok grid place-items-center">
+          <CircleCheck size={26} />
+        </span>
+        <div className="min-w-0">
+          <div className="text-[17px] font-semibold font-[family-name:var(--font-display)]">Download complete</div>
+          <div className="text-muted tabular-nums">Downloaded {fmtBytes(d.size ?? d.downloaded)}{d.size != null && ` (${d.size.toLocaleString()} bytes)`}</div>
+        </div>
+      </div>
+      <label className="block mt-4">
+        <span className="block text-muted mb-1">Address</span>
+        <input readOnly className={box} value={d.url} onFocus={(e) => e.target.select()} />
+      </label>
+      <label className="block mt-2.5">
+        <span className="block text-muted mb-1">The file is saved as</span>
+        <input ref={pathBox} readOnly className={box} value={path} title={path} onFocus={(e) => e.target.select()} />
+      </label>
+      {d.error && <p className="mt-2.5 text-danger">{d.error}</p>}
+      {trouble && <p className="mt-2.5 text-danger">{trouble}</p>}
+      <div className="mt-auto pt-3 flex items-center gap-2">
+        <Button variant="primary" icon={ExternalLink} autoFocus onClick={act(() => api.openFile(d.id))}>Open</Button>
+        <Button icon={FolderOpen} onClick={act(() => api.openFolder(d.id))}>Open folder</Button>
+        <Button className="ml-auto w-[84px]" onClick={() => win.close()}>Close</Button>
+      </div>
+      <div className="mt-2">
+        <Check checked={hide} onChange={setNext} label="Don't show this window when a download completes" />
+      </div>
     </div>
   );
 }

@@ -16,7 +16,7 @@ const SECTIONS = [
 ] as const;
 type Section = (typeof SECTIONS)[number]["key"];
 
-/** Settings, grouped into plain-language sections. Every change is saved as
+/** The options, grouped into plain-language sections. Every change is saved as
  *  soon as it's made. They used to wait for a Save button, and closing the
  *  window any other way (✕, Esc, Cancel) quietly threw them away, so a switch
  *  looked like it did nothing. */
@@ -73,9 +73,9 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
 
   return (
     <Modal
-      title="Settings"
+      title="Options"
       icon={Cog}
-      width={820}
+      width={800}
       onClose={close}
       bodyClass="!p-0"
       footer={
@@ -85,17 +85,15 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
         </>
       }
     >
-      <div className="flex h-[480px] border-t border-line">
-        <nav className="w-[190px] shrink-0 p-2.5 space-y-0.5 bg-surface-2 border-r border-line" role="tablist" aria-orientation="vertical">
+      <div className="flex h-[470px] border-t border-line">
+        <nav className="w-[170px] shrink-0 p-2.5 space-y-0.5 bg-surface-2 border-r border-line" role="tablist" aria-orientation="vertical">
           {SECTIONS.map((x) => (
             <button
               key={x.key}
               role="tab"
               aria-selected={tab === x.key}
               onClick={() => setTab(x.key)}
-              className={`w-full flex items-center gap-2.5 h-9 px-2.5 rounded-lg text-left cursor-pointer transition-colors ${
-                tab === x.key ? "bg-surface shadow-[var(--shadow-card)] font-medium" : "hover:bg-hover"
-              }`}
+              className={`w-full flex items-center gap-2.5 h-8 px-2.5 rounded-lg text-left ${tab === x.key ? "bg-selected font-medium" : "hover:bg-hover"}`}
             >
               <x.icon size={16} className={tab === x.key ? "text-accent" : "text-muted"} />
               {x.label}
@@ -109,8 +107,11 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
               <SettingRow title="Start Swoop with Windows" description="Runs quietly in the system tray so browser downloads always have somewhere to go.">
                 <Switch label="Start with Windows" checked={s.startWithWindows} onChange={(v) => set("startWithWindows", v)} />
               </SettingRow>
-              <SettingRow title="Ask before downloading" description="Shows the file name and folder first. Turn off to start browser downloads straight away.">
-                <Switch label="Ask before downloading" checked={s.showCaptureDialog} onChange={(v) => set("showCaptureDialog", v)} />
+              <SettingRow title="Start with your browser" description="Swoop waits in the system tray while a connected browser is open. It finds the videos on pages as they load, and its windows open at once.">
+                <Switch label="Start with the browser" checked={s.startWithBrowser} onChange={(v) => set("startWithBrowser", v)} />
+              </SettingRow>
+              <SettingRow title="“Download file info” window" description="Asks for the name and folder of each file from the browser; meanwhile it's already downloading. Turn off to have files saved without asking.">
+                <Switch label="Download file info window" checked={s.showCaptureDialog} onChange={(v) => set("showCaptureDialog", v)} />
               </SettingRow>
               <SettingRow title="Show a progress window" description="Opens a small window for each download you start. Progress always shows in the main list.">
                 <Switch label="Show progress window" checked={s.showProgressWindow} onChange={(v) => set("showProgressWindow", v)} />
@@ -121,7 +122,7 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
               >
                 <Switch label="Download complete window" checked={s.showCompleteDialog} onChange={(v) => set("showCompleteDialog", v)} />
               </SettingRow>
-              <SettingRow title="Notice copied links" description="When you copy a link to a file, Swoop offers to download it.">
+              <SettingRow title="Notice copied links" description="When you copy the link of a file, Swoop offers to download it.">
                 <Switch label="Watch clipboard" checked={s.clipboardMonitor} onChange={(v) => set("clipboardMonitor", v)} />
               </SettingRow>
               <SettingRow title="Welcome tour" description="See the first-run introduction again.">
@@ -214,10 +215,10 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
 
           {tab === "videos" && (
             <>
-              <SettingRow title="When you click “Download this video”" description="Ask shows the quality list. A fixed quality starts the download straight away.">
+              <SettingRow title="When you click “Download this video”" description="The list of qualities opens right on the web page. With a fixed quality the download starts straight away.">
                 <Select value={s.videoClickAction || "ask"} onChange={(e) => set("videoClickAction", e.target.value)} aria-label="When you click Download this video">
-                  <option value="ask">Ask me each time</option>
-                  <option value="best">Best available quality</option>
+                  <option value="ask">Show the list of qualities</option>
+                  <option value="best">Best quality</option>
                   <option value="h2160">4K (2160p)</option>
                   <option value="h1080">Full HD (1080p)</option>
                   <option value="h720">HD (720p)</option>
@@ -225,8 +226,8 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
                   <option value="audio">Audio only (MP3)</option>
                 </Select>
               </SettingRow>
-              <SettingRow title="Get videos ready in advance" description="When the video button appears, Swoop looks up the video's qualities in the background so clicking opens them instantly.">
-                <Switch label="Get videos ready in advance" checked={s.videoPrefetch} onChange={(v) => set("videoPrefetch", v)} />
+              <SettingRow title="Find videos in advance" description="As soon as a page with a video loads, Swoop finds its qualities and sizes, so that a click doesn't have to wait.">
+                <Switch label="Find videos in advance" checked={s.videoPrefetch} onChange={(v) => set("videoPrefetch", v)} />
               </SettingRow>
               <SettingRow title="Prefer MP4" description="Plays on every device and TV. Turn off to allow WebM/MKV, which some sites use for top quality.">
                 <Switch label="Prefer MP4" checked={s.preferMp4} onChange={(v) => set("preferMp4", v)} />
@@ -236,8 +237,8 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
               </SettingRow>
               <div className="py-4 space-y-2">
                 <div className="font-medium">Video tools</div>
-                <ToolLine name="yt-dlp" hint="finds the video on a page" path={tools?.ytdlp} />
-                <ToolLine name="ffmpeg" hint="joins video and audio" path={tools?.ffmpeg} />
+                <ToolLine name="yt-dlp" hint="finds the video on a page" path={tools?.ytdlp} without="needed for videos" install="winget install yt-dlp.yt-dlp" />
+                <ToolLine name="ffmpeg" hint="joins picture and sound" path={tools?.ffmpeg} without="needed to join picture and sound" install="winget install Gyan.FFmpeg" />
                 <p className="text-[12px] text-faint pt-1">Copy-protected streams (Netflix, Prime Video, Disney+, Spotify) can't be downloaded.</p>
               </div>
             </>
@@ -302,12 +303,23 @@ export function SettingsDialog({ onClose, initialTab }: { onClose: () => void; i
   );
 }
 
-function ToolLine({ name, hint, path }: { name: string; hint: string; path: string | null | undefined }) {
+/** One of the programs behind video downloads; `without`/`install`: why and how to get it when it's missing. */
+function ToolLine({ name, hint, path, without, install }: { name: string; hint: string; path: string | null | undefined; without: string; install: string }) {
+  const toast = useToast();
   return (
-    <div className="flex items-center gap-3 px-3.5 h-11 rounded-xl border border-line">
-      {path ? <CheckCircle2 size={16} className="text-ok" /> : <XCircle size={16} className="text-danger" />}
-      <span className="font-medium w-16">{name}</span>
-      <span className="text-muted flex-1 truncate" title={path ?? undefined}>{path ? hint : "not found — video downloads won't work"}</span>
+    <div className="flex items-center gap-3 px-3 min-h-10 py-1.5 rounded-xl border border-line-strong">
+      {path === undefined ? <span className="size-4" /> : path ? <CheckCircle2 size={16} className="text-ok" /> : <XCircle size={16} className="text-danger" />}
+      <span className="font-medium w-14">{name}</span>
+      {path === null ? (
+        <>
+          <span className="flex-1 min-w-0">
+            Not found, {without}. To get it, run this in Terminal: <code className="select-all text-[12px]">{install}</code>
+          </span>
+          <Button size="sm" icon={Copy} onClick={() => navigator.clipboard.writeText(install).then(() => toast("Copied", "ok"))}>Copy</Button>
+        </>
+      ) : (
+        <span className="text-muted flex-1 truncate" title={path}>{hint}</span>
+      )}
     </div>
   );
 }

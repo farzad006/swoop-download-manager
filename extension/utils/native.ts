@@ -1,41 +1,23 @@
+/** What the background script needs from the browser to talk to Swoop. */
+
 import { browser } from "wxt/browser";
-import { DEFAULT_CONFIG, type AppConfig } from "./rules";
 
 export const HOST = "com.alistudio.swoop.host";
 
-export interface NativeReply {
-  ok: boolean;
-  error?: string;
-  [k: string]: unknown;
-}
-
-export async function sendNative(msg: Record<string, unknown>): Promise<NativeReply> {
-  try {
-    return (await browser.runtime.sendNativeMessage(HOST, msg)) as NativeReply;
-  } catch (e) {
-    return { ok: false, error: String((e as Error)?.message ?? e) };
-  }
-}
-
-let cached: { cfg: AppConfig; at: number } | null = null;
-
-/** Capture rules from the app, refreshed every few minutes. */
-export async function getConfig(force = false): Promise<AppConfig> {
-  if (!force && cached && Date.now() - cached.at < 5 * 60_000) return cached.cfg;
-  const r = await sendNative({ type: "config" });
-  if (r.ok) {
-    cached = {
-      cfg: {
-        captureExtensions: (r.captureExtensions as string[]) ?? DEFAULT_CONFIG.captureExtensions,
-        excludedSites: (r.excludedSites as string[]) ?? [],
-        minSizeKb: (r.minSizeKb as number) ?? 0,
-        videoPanel: (r.videoPanel as boolean) ?? true,
-      },
-      at: Date.now(),
-    };
-    return cached.cfg;
-  }
-  return cached?.cfg ?? DEFAULT_CONFIG;
+/**
+ * Answers messages from the extension's other parts with what `handle` returns
+ * or resolves to; nothing for `undefined`. (Not every browser takes a promise
+ * from the listener itself.)
+ */
+export function answerMessages(handle: (msg: any, sender: { tab?: { id?: number; title?: string }; frameId?: number }) => unknown): () => void {
+  const listener = (msg: any, sender: any, respond: (r: unknown) => void) => {
+    const r = handle(msg, sender);
+    if (r === undefined) return;
+    Promise.resolve(r).then(respond, (e) => respond({ ok: false, error: String(e?.message ?? e) }));
+    return true as const;
+  };
+  browser.runtime.onMessage.addListener(listener);
+  return () => browser.runtime.onMessage.removeListener(listener);
 }
 
 export async function cookieHeader(url: string): Promise<string> {
@@ -47,25 +29,29 @@ export async function cookieHeader(url: string): Promise<string> {
   }
 }
 
-/** Cookies for several URLs as plain objects (the app writes a cookies.txt for yt-dlp). */
+/** Cookies for several addresses as plain objects (Swoop writes a cookies.txt for yt-dlp). */
 export async function cookieObjects(urls: string[]) {
-  const seen = new Map<string, object>();
+  // One question per folder: all files in it get the same cookies.
+  const places = new Map<string, string>();
   for (const url of urls) {
     try {
-      for (const c of await browser.cookies.getAll({ url })) {
-        seen.set(`${c.domain}|${c.path}|${c.name}`, {
-          name: c.name,
-          value: c.value,
-          domain: c.domain,
-          path: c.path,
-          secure: c.secure,
-          hostOnly: c.hostOnly,
-          expirationDate: c.expirationDate ?? null,
-        });
-      }
+      places.set(new URL(".", url).href, url);
     } catch {
-      /* invalid url */
+      /* not an address */
     }
+  }
+  const found = await Promise.all([...places.values()].map((url) => browser.cookies.getAll({ url }).catch(() => [])));
+  const seen = new Map<string, object>();
+  for (const c of found.flat()) {
+    seen.set(`${c.domain}|${c.path}|${c.name}`, {
+      name: c.name,
+      value: c.value,
+      domain: c.domain,
+      path: c.path,
+      secure: c.secure,
+      hostOnly: c.hostOnly,
+      expirationDate: c.expirationDate ?? null,
+    });
   }
   return [...seen.values()];
 }

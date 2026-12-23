@@ -14,6 +14,8 @@ pub enum Error {
     BadRange,
     #[error("connection closed before the segment finished")]
     Incomplete,
+    #[error("network error: the server stopped sending")]
+    Stalled,
     #[error("invalid URL: {0}")]
     InvalidUrl(String),
 }
@@ -22,10 +24,15 @@ impl Error {
     /// Transient failures worth retrying on the same segment.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Error::Network(_) | Error::Incomplete | Error::BadRange => true,
+            Error::Network(_) | Error::Incomplete | Error::Stalled | Error::BadRange => true,
             Error::Http(s) => *s >= 500 || *s == 429 || *s == 408,
             _ => false,
         }
+    }
+
+    /// Says something about the way to the server rather than the file.
+    pub(crate) fn is_connection(&self) -> bool {
+        matches!(self, Error::Network(_) | Error::Incomplete | Error::Stalled)
     }
 }
 

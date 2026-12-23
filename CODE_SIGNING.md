@@ -22,11 +22,11 @@ Changes from anyone outside the team arrive as pull requests and are reviewed by
 
 ## Privacy policy
 
-See [PRIVACY.md](PRIVACY.md). In short, Swoop has no accounts, ads, analytics or telemetry. It only connects to the websites you download from, plus one optional daily check for a newer version of the video downloader (yt-dlp), which you can turn off in Settings → Videos.
+See [PRIVACY.md](PRIVACY.md). In short, Swoop has no accounts, ads, analytics or telemetry. It only connects to the websites you download from, plus one optional daily check for a newer version of the video downloader (yt-dlp), which you can turn off in Options → Videos.
 
 ## Installing and uninstalling
 
-Swoop installs for the current user only. It adds registry entries (for that user) so that browsers with the Swoop extension can talk to it. The extension itself is only added to a browser when you choose to. Uninstalling from Windows Settings → Apps removes those entries. Starting with Windows is off unless you turn it on.
+Swoop installs for the current user only. It adds registry entries (for that user) so that browsers with the Swoop extension can talk to it. The extension itself is only added to a browser when you choose to. Uninstalling from Windows Settings → Apps removes those entries. Starting with Windows is off unless you turn it on; starting in the background with a connected browser can be turned off.
 
 ## Reporting a problem
 

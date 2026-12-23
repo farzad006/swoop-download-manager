@@ -12,13 +12,13 @@ const shots = [
   { name: "main", url: "/", size: [1180, 720] },
   { name: "main-dark", url: "/", size: [1180, 720], dark: true },
   { name: "welcome", url: "/?onboarding=1", size: [1180, 720] },
-  { name: "empty", url: "/?empty=1", size: [1180, 720] },
-  { name: "download-dialog", url: "/#/capture/demo", size: [600, 470] },
-  { name: "video-quality", url: "/#/video/demo", size: [680, 600] },
-  { name: "progress", url: "/#/progress/1", size: [540, 420] },
+  // The windows have the sizes set in windows.rs.
+  { name: "download-dialog", url: "/#/capture/demo", size: [600, 296] },
+  { name: "video-quality", url: "/#/video/demo", size: [600, 500] },
+  { name: "progress", url: "/#/progress/1", size: [560, 430] },
   { name: "browsers", url: "/#/browsers/chrome,edge,opera,firefox", size: [700, 640] },
-  { name: "settings", url: "/", size: [1180, 720], click: 'button[aria-label="Settings"]' },
-  { name: "support", url: "/", size: [1180, 720], click: 'button[aria-label="Support Swoop"]' },
+  { name: "options", url: "/", size: [1180, 720], click: "Options" },
+  { name: "scheduler", url: "/", size: [1180, 720], click: "Scheduler" },
 ];
 
 const browser = await chromium.launch({ channel: "msedge", headless: true });
@@ -27,7 +27,7 @@ for (const s of shots) {
   await page.goto(BASE + s.url);
   await page.waitForTimeout(1800);
   if (s.click) {
-    await page.click(s.click);
+    await page.getByRole("button", { name: s.click, exact: true }).click();
     await page.waitForTimeout(600);
   }
   await page.screenshot({ path: join(out, `${s.name}.png`) });

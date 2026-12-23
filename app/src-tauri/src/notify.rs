@@ -23,6 +23,9 @@ fn app_id(app: &AppHandle) -> String {
 }
 
 pub fn download_complete(app: &AppHandle, name: &str, path: PathBuf) {
+    if std::env::var_os("SWOOP_DATA_DIR").is_some() {
+        return; // a test run keeps to itself
+    }
     let handle = app.clone();
     let toast = Toast::new(&app_id(app))
         .title("Download complete")

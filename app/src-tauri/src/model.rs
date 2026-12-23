@@ -33,6 +33,10 @@ pub struct DownloadRecord {
     pub added_at: i64,
     pub last_try_at: Option<i64>,
     pub completed_at: Option<i64>,
+    /// Not for the list: the user is still deciding on it, or it's being
+    /// deleted. Filled in by the manager, not stored.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,6 +116,9 @@ pub struct Settings {
     pub show_complete_dialog: bool,
     pub clipboard_monitor: bool,
     pub start_with_windows: bool,
+    /// Start (hidden, in the tray) when a connected browser starts, so the
+    /// first click doesn't wait for Swoop.
+    pub start_with_browser: bool,
     pub video_panel: bool,
     pub proxy: Option<String>,
     pub prefer_mp4: bool,
@@ -150,6 +157,7 @@ impl Default for Settings {
             show_complete_dialog: true,
             clipboard_monitor: true,
             start_with_windows: false,
+            start_with_browser: true,
             video_panel: true,
             proxy: None,
             prefer_mp4: true,
@@ -161,6 +169,13 @@ impl Default for Settings {
             max_downloads: 4,
             scan_downloads: false,
         }
+    }
+}
+
+impl Settings {
+    /// The proxy to go through, if one is set.
+    pub fn proxy(&self) -> Option<&str> {
+        self.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty())
     }
 }
 

@@ -1,6 +1,6 @@
 use percent_encoding::percent_decode_str;
 use reqwest::header::{self, HeaderMap};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
@@ -27,17 +27,29 @@ impl Probe {
 /// total size in one round trip. Falls back to a plain GET if the range
 /// request is rejected.
 pub async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Probe> {
-    let resp = client.get(url).headers(headers.clone()).header(header::RANGE, "bytes=0-0").send().await?;
-    let resp = if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE || resp.status().is_client_error() {
-        let status = resp.status().as_u16();
-        let plain = client.get(url).headers(headers.clone()).send().await?;
-        if !plain.status().is_success() {
-            return Err(status_error(plain.status().as_u16().max(status)));
+    Ok(ask(client, url, headers, Some(ONE_BYTE)).await?.0)
+}
+
+pub(crate) const ONE_BYTE: &str = "bytes=0-0";
+
+/// Asks for `range` and reads from the answer's headers what the file is. The
+/// answer comes along: a download uses its first one for data as well.
+pub(crate) async fn ask(client: &Client, url: &str, headers: &HeaderMap, mut range: Option<&str>) -> Result<(Probe, Response)> {
+    let get = |range: Option<&str>| {
+        let rb = client.get(url).headers(headers.clone());
+        match range {
+            Some(r) => rb.header(header::RANGE, r),
+            None => rb,
         }
-        plain
-    } else {
-        resp
     };
+    let mut resp = get(range).send().await?;
+    if resp.status().is_client_error() && range.take().is_some() {
+        let refused = resp.status().as_u16();
+        resp = get(None).send().await?;
+        if !resp.status().is_success() {
+            return Err(status_error(resp.status().as_u16().max(refused)));
+        }
+    }
     let status = resp.status();
     if !status.is_success() {
         return Err(status_error(status.as_u16()));
@@ -49,7 +61,12 @@ pub async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Pr
         let total = get(header::CONTENT_RANGE).and_then(|cr| parse_content_range_total(&cr));
         (total.is_some(), total)
     } else {
-        (false, resp.content_length().filter(|_| h.get(header::CONTENT_ENCODING).is_none()))
+        let size = resp.content_length().filter(|_| h.get(header::CONTENT_ENCODING).is_none());
+        // Asked for a range that is the whole file, some servers (Apache) just
+        // send the file, and only this header says that they do ranges. Not one
+        // that ignored a request for a single byte.
+        let says_so = h.get(header::ACCEPT_RANGES).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"bytes"));
+        (says_so && size.is_some() && range.is_some_and(|r| r != ONE_BYTE), size)
     };
     let content_type = get(header::CONTENT_TYPE);
     let final_url = resp.url().to_string();
@@ -59,7 +76,7 @@ pub async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Pr
         .map(|n| with_extension_for(n, content_type.as_deref()))
         .unwrap_or_else(|| with_extension_for("download".into(), content_type.as_deref()));
 
-    Ok(Probe {
+    let probe = Probe {
         final_url,
         size,
         resumable,
@@ -67,13 +84,15 @@ pub async fn probe(client: &Client, url: &str, headers: &HeaderMap) -> Result<Pr
         last_modified: get(header::LAST_MODIFIED),
         file_name: sanitize_file_name(&file_name),
         content_type,
-    })
+    };
+    Ok((probe, resp))
 }
 
 pub(crate) fn status_error(code: u16) -> Error {
     match code {
-        // 472: PornHub's file servers (phncdn) for a signed link past its `validto`.
-        401 | 403 | 410 | 472 => Error::LinkExpired(code),
+        // 472 and 474: some video servers' own codes for a signed link that is
+        // too old or meant for another connection.
+        401 | 403 | 410 | 472 | 474 => Error::LinkExpired(code),
         _ => Error::Http(code),
     }
 }
@@ -87,6 +106,12 @@ pub fn parse_content_range_total(v: &str) -> Option<u64> {
 pub fn parse_content_range_start(v: &str) -> Option<u64> {
     let spec = v.trim().strip_prefix("bytes")?.trim();
     spec.split_once('-')?.0.trim().parse().ok()
+}
+
+/// `bytes 100-199/1000` → 200, the offset after the last byte.
+pub fn parse_content_range_end(v: &str) -> Option<u64> {
+    let spec = v.trim().strip_prefix("bytes")?.trim();
+    spec.split_once('-')?.1.split('/').next()?.trim().parse::<u64>().ok()?.checked_add(1)
 }
 
 pub fn filename_from_disposition(cd: &str) -> Option<String> {
@@ -213,6 +238,8 @@ mod tests {
         assert_eq!(parse_content_range_total("bytes 0-0/12345"), Some(12345));
         assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
         assert_eq!(parse_content_range_start("bytes 100-199/1000"), Some(100));
+        assert_eq!(parse_content_range_end("bytes 100-199/1000"), Some(200));
+        assert_eq!(parse_content_range_end("bytes */1000"), None);
     }
 
     #[test]

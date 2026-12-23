@@ -1,10 +1,17 @@
 /** Decisions shared by the background script: what to capture, what counts as media. */
 
+/** Swoop's settings that matter here. It says so when they change. */
 export interface AppConfig {
   captureExtensions: string[];
   excludedSites: string[];
   minSizeKb: number;
   videoPanel: boolean;
+  /** What a click on the video button does: "ask" shows the qualities, else it's the quality to get. */
+  videoClickAction: string;
+  /** Look videos up as soon as a page shows them. */
+  videoPrefetch: boolean;
+  /** Start Swoop with the browser, so that the first click finds it ready. */
+  startWithBrowser: boolean;
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -13,6 +20,9 @@ export const DEFAULT_CONFIG: AppConfig = {
   excludedSites: [],
   minSizeKb: 0,
   videoPanel: true,
+  videoClickAction: "ask",
+  videoPrefetch: true,
+  startWithBrowser: true,
 };
 
 export function extensionOf(nameOrUrl: string): string {

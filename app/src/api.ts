@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 export type Status = "queued" | "probing" | "downloading" | "paused" | "completed" | "failed";
 export type Kind = "http" | "video";
@@ -23,6 +24,8 @@ export interface Download {
   addedAt: number;
   lastTryAt: number | null;
   completedAt: number | null;
+  /** Not in the list: the user is still being asked about it. */
+  hidden?: boolean;
 }
 
 export interface NewDownload {
@@ -73,6 +76,8 @@ export interface Settings {
   showCompleteDialog: boolean;
   clipboardMonitor: boolean;
   startWithWindows: boolean;
+  /** Start in the tray along with a connected browser. */
+  startWithBrowser: boolean;
   videoPanel: boolean;
   proxy: string | null;
   preferMp4: boolean;
@@ -98,16 +103,6 @@ export interface Queue {
   running: boolean;
 }
 
-export interface ProbeResult {
-  fileName: string;
-  size: number | null;
-  resumable: boolean;
-  contentType: string | null;
-  finalUrl: string;
-  category: string;
-  destDir: string;
-}
-
 export interface DownloadCapture {
   type: "download";
   url: string;
@@ -118,6 +113,21 @@ export interface DownloadCapture {
   fileName?: string | null;
   fileSize?: number | null;
   mime?: string | null;
+  /** From the clipboard: nothing is fetched until the user agrees. */
+  copied?: boolean;
+  /** The download this asks about; it's already running. */
+  downloadId?: number | null;
+}
+
+/** The answer to "Download file info"; what's left out stays as it is. */
+export interface Decision {
+  fileName?: string;
+  destDir?: string;
+  category?: string;
+  description?: string;
+  /** False: "Download later". */
+  start: boolean;
+  queueId?: number | null;
 }
 
 export interface MediaStream {
@@ -125,6 +135,8 @@ export interface MediaStream {
   kind: "hls" | "dash" | "file";
   mime?: string | null;
   size?: number | null;
+  /** The page's player has this one open. */
+  playing?: boolean;
 }
 
 export interface VideoCapture {
@@ -136,7 +148,10 @@ export interface VideoCapture {
 
 export interface LinksCapture {
   type: "links";
+  /** Empty for addresses of different sites. */
   pageUrl: string;
+  /** Typed into "Add URL", so all of them are wanted. */
+  typed?: boolean;
   links: { url: string; text: string }[];
   cookies?: string | null;
   userAgent?: string | null;
@@ -149,6 +164,9 @@ export interface VideoChoice {
   label: string;
   height: number | null;
   size: number | null;
+  /** `size` is worked out, not known. */
+  approx?: boolean;
+  ext?: string | null;
 }
 
 export interface VideoInfoResult {
@@ -191,8 +209,16 @@ export interface BrowserStatus {
 export const api = {
   list: () => invoke<Download[]>("list_downloads"),
   get: (id: number) => invoke<Download | null>("get_download", { id }),
-  add: (download: NewDownload, start: boolean) => invoke<number>("add_download", { download, start }),
   addMany: (downloads: NewDownload[], start: boolean) => invoke<number[]>("add_many", { downloads, start }),
+  /** Answers "Download file info"; returns the download this window goes on to show, if any. */
+  decide: (token: string, decision: Decision) => invoke<number | null>("decide_download", { token, decision }),
+  /** Opens the window with every quality and file for a video that failed. */
+  videoOptions: (id: number) => invoke<void>("video_options", { id }),
+  /** Opens a download's own window. */
+  show: (id: number) => invoke<void>("show_download", { id }),
+  /** Opens the web page a download came from. */
+  openPage: (id: number) => invoke<void>("open_page", { id }),
+  quit: () => invoke<void>("quit"),
   start: (id: number) => invoke<void>("start_download", { id }),
   pause: (id: number) => invoke<void>("pause_download", { id }),
   pauseAll: () => invoke<void>("pause_all"),
@@ -201,7 +227,6 @@ export const api = {
   refreshAddress: (id: number, url: string) => invoke<void>("refresh_address", { id, url }),
   openFile: (id: number) => invoke<void>("open_file", { id }),
   openFolder: (id: number) => invoke<void>("open_folder", { id }),
-  probe: (url: string, headers: [string, string][] = []) => invoke<ProbeResult>("probe_url", { url, headers }),
   placement: (fileName: string) => invoke<{ category: string; destDir: string }>("placement_for", { fileName }),
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<void>("save_settings", { settings }),
@@ -216,7 +241,8 @@ export const api = {
   videoInfo: (token: string) => invoke<VideoInfoResult>("video_info", { token }),
   addVideo: (a: {
     token: string;
-    sourceUrl: string;
+    /** Null while it isn't known yet: finding the video is the download's first step then. */
+    sourceUrl: string | null;
     choice: string;
     fileName: string;
     destDir: string;
@@ -226,12 +252,14 @@ export const api = {
   addStreamDirect: (a: { token: string; url: string; fileName: string; destDir: string; start: boolean }) =>
     invoke<number>("add_stream_direct", a),
   tools: () => invoke<ToolStatus>("tool_status"),
+  /** What was typed into "Add URL": a file's address, a video page's, a numbered series, or several, a line each. */
   captureUrl: (url: string) => invoke<void>("capture_url", { url }),
+  /** An address that turned out to be a web page: opens the window with the videos on it. */
+  findVideos: (url: string) => invoke<void>("find_videos", { url }),
   browsers: () => invoke<BrowserStatus[]>("list_browsers"),
   /** Opens the browser and copies its extensions-page address (returned). */
   openBrowserSetup: (id: string) => invoke<string | null>("open_browser_setup", { id }),
   revealExtension: (id: string) => invoke<void>("reveal_extension", { id }),
-  showMain: () => invoke<void>("show_main"),
   about: () => invoke<{ version: string; projectUrl: string; supportUrl: string; supportEmail: string }>("about"),
   openLink: (which: "project" | "issues" | "releases" | "support") => invoke<void>("open_link", { which }),
   takeBrowserSelection: () => invoke<string[]>("take_browser_selection"),
@@ -240,6 +268,14 @@ export const api = {
 };
 
 export const MAIN_QUEUE = 1;
+
+let own: ReturnType<typeof getCurrentWindow> | undefined;
+/**
+ * This window, always as the same object. Tauri's own function makes a new one
+ * each time, and an effect that depends on that runs again at every drawing:
+ * the progress window used to keep four processor cores busy that way.
+ */
+export const thisWindow = () => (own ??= getCurrentWindow());
 
 export function fmtBytes(n: number | null | undefined): string {
   if (n == null) return "";
@@ -260,7 +296,7 @@ export function fmtSpeed(bps: number): string {
 
 export function fmtEta(secs: number | null | undefined): string {
   if (secs == null || !isFinite(secs)) return "";
-  if (secs < 60) return `${secs} sec`;
+  if (secs < 60) return `${Math.round(secs)} sec`;
   const h = Math.floor(secs / 3600);
   const m = Math.floor((secs % 3600) / 60);
   const s = secs % 60;
@@ -281,12 +317,6 @@ export function percent(done: number, total: number | null | undefined): number 
   return total ? Math.min(100, (done / total) * 100) : null;
 }
 
-/** Splits a file name into stem and extension (".zip"). */
-export function splitExt(name: string): [string, string] {
-  const i = name.lastIndexOf(".");
-  return i > 0 ? [name.slice(0, i), name.slice(i)] : [name, ""];
-}
-
 export function joinPath(dir: string, name: string): string {
   return dir.endsWith("\\") || dir.endsWith("/") ? dir + name : `${dir}\\${name}`;
 }
@@ -300,37 +330,30 @@ export function describeError(raw: string | null | undefined): { text: string; a
   if (e.includes("link expired") || e.includes("http 401") || e.includes("http 403") || e.includes("http 410"))
     return { text: "The link expired or needs you to be signed in.", action: "fix-link" };
   if (e.includes("http 404")) return { text: "The file isn't on the server any more.", action: "fix-link" };
-  if (e.includes("drm")) return { text: "This video is copy-protected (DRM) and can't be downloaded.", action: null };
+  if (e.includes("drm") || e.includes("ran out of space")) return { text: raw!, action: e.includes("drm") ? null : "retry" };
   if (e.includes("isn't supported for video") || e.includes("unsupported url")) return { text: "This site isn't supported for video downloads.", action: null };
   if (e.includes("yt-dlp was not found")) return { text: "Video downloads need yt-dlp, which wasn't found.", action: "settings" };
   if (e.includes("disk error") || e.includes("space")) return { text: "Couldn't save the file. Check free space and the folder.", action: "retry" };
+  if (e.includes("not a bot")) return { text: "YouTube wants to be sure that you're not a bot. Sign in to YouTube in your browser, then try again.", action: "retry" };
+  if (e.includes("http 429")) return { text: "The website has had too many requests. Wait a while, then try again.", action: "retry" };
   if (e.includes("http 5")) return { text: "The website's server had a problem.", action: "retry" };
   if (e.includes("network") || e.includes("connection") || e.includes("timed out") || e.includes("dns"))
     return { text: "Connection problem. Check your internet and try again.", action: "retry" };
   return { text: raw!.replace(/^error:\s*/i, ""), action: "retry" };
 }
 
-/** "about 2 min left" style wording. */
-export function fmtEtaFriendly(secs: number | null | undefined): string {
-  if (secs == null || !isFinite(secs)) return "";
-  if (secs < 10) return "a few seconds left";
-  if (secs < 60) return `${secs} sec left`;
-  if (secs < 3600) return `about ${Math.round(secs / 60)} min left`;
-  const h = Math.floor(secs / 3600);
-  const m = Math.round((secs % 3600) / 60);
-  return `about ${h} hr${m ? ` ${m} min` : ""} left`;
-}
-
-export function fmtRelative(unix: number | null | undefined): string {
-  if (!unix) return "";
-  const d = Date.now() / 1000 - unix;
-  if (d < 60) return "just now";
-  if (d < 3600) return `${Math.floor(d / 60)} min ago`;
-  const date = new Date(unix * 1000);
-  const today = new Date();
-  if (date.toDateString() === today.toDateString()) return `today ${date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
-  const y = new Date(today);
-  y.setDate(today.getDate() - 1);
-  if (date.toDateString() === y.toDateString()) return "yesterday";
-  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+/** What a running download is doing when it isn't receiving data; `short` for a column of the list. */
+export function phaseText(phase: string | null | undefined, short = false): string {
+  switch (phase) {
+    case "Looking":
+      return short ? "Finding it…" : "Finding the video…";
+    case "Starting":
+      return "Starting…";
+    case "Waiting":
+      return short ? "Waiting…" : "Waiting for the site to open it…";
+    case "Processing":
+      return short ? "Joining…" : "Joining picture and sound…";
+    default:
+      return phase ?? "";
+  }
 }

@@ -1,124 +1,90 @@
-// Live check of the "Download this video" flow in the real app:
-//  - how long after the click the quality list appears, without and with
-//    "Get videos ready in advance";
-//  - that a video whose title has ’ and – finishes as completed.
-// Needs: swoop-testserver on 127.0.0.1:8899, Swoop started with SWOOP_DATA_DIR
-// and WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9557,
-// `npm run build:chrome`. Run: SWOOP_DATA_DIR=... node e2e/video-speed.e2e.mjs
-import { chromium } from "playwright-core";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+// How long it takes until something is on the screen: the qualities after a page
+// has loaded, the list after a click, each window after the click that opens it.
+// And that a video whose title has ’ and – in it ends up as a finished file.
+// Run: python tools/scripts/hidden_desktop.py node extension/e2e/video-speed.e2e.mjs
+import { join } from "node:path";
+import { BASE, check, exists, firstShown, onScreen, panel, pointAt, record, rig, sleep, summary, until } from "./rig.mjs";
 
-const EXT_ID = "fhnkijclhenhpkpllphcclallnnkkiib";
-const BASE = "http://127.0.0.1:8899";
-const DATA = process.env.SWOOP_DATA_DIR;
-if (!DATA) throw new Error("set SWOOP_DATA_DIR to the test Swoop's data folder");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const results = [];
-const check = (name, ok, detail = "") => {
-  results.push(ok);
-  console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `  (${detail})` : ""}`);
-};
-
-// --- the app's own WebView2 (to drive settings and watch its windows)
-let app;
-for (let i = 0; i < 40 && !app; i++) {
-  app = await chromium.connectOverCDP("http://127.0.0.1:9557").catch(() => undefined);
-  if (!app) await sleep(250);
-}
-if (!app) throw new Error("couldn't attach to Swoop's WebView2 on port 9557");
-const appPages = () => app.contexts().flatMap((c) => c.pages());
-const main = appPages().find((p) => !p.url().includes("#/"));
-const invoke = (cmd, args) => main.evaluate(([c, a]) => window.__TAURI_INTERNALS__.invoke(c, a), [cmd, args]);
-const setPrefetch = async (on) => {
-  const s = await invoke("get_settings");
-  await invoke("save_settings", { settings: { ...s, videoPrefetch: on, videoClickAction: "ask" } });
-};
-
-// --- Edge with the extension, throwaway profile. Edge (like Chrome 137+)
-// ignores --load-extension now, so the extension is loaded over CDP, which
-// needs Playwright's pipe connection and --enable-unsafe-extension-debugging.
-const ext = resolve("./.output/chrome-mv3");
-const profile = mkdtempSync(join(tmpdir(), "swoop-video-"));
-const ctx = await chromium.launchPersistentContext(profile, {
-  executablePath: "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-  headless: false,
-  args: ["--enable-unsafe-extension-debugging", "--window-position=-2400,0"],
-  ignoreDefaultArgs: ["--disable-extensions", "--disable-component-extensions-with-background-pages"],
-});
-const browser = ctx.browser();
-const loaded = await (await browser.newBrowserCDPSession()).send("Extensions.loadUnpacked", { path: ext });
-if (loaded.id !== EXT_ID) throw new Error(`extension loaded as ${loaded.id}, expected ${EXT_ID}`);
-for (let i = 0; i < 60 && !ctx.serviceWorkers().some((w) => w.url().includes(EXT_ID)); i++) await sleep(250);
-
-/** Opens a fresh copy of the test page, waits `think` ms (a person moving to the
- *  button), clicks "Download this video" and times until the quality list shows. */
-async function clickToQualityList(think) {
-  const page = await ctx.newPage();
-  await page.goto(`${BASE}/video-page?n=${Date.now()}`); // new URL each time: nothing cached
-  const v = await page.locator("#v").boundingBox();
-  await page.mouse.move(v.x + v.width / 2, v.y + v.height / 2); // the button appears
-  await sleep(think);
-  // Move again (as a person heading for the button would): the first move can
-  // land before the content script has started.
-  await page.mouse.move(v.x + v.width / 2 + 5, v.y + v.height / 2);
-  await sleep(100);
-  const box = await page.locator("swoop-panel").boundingBox();
-  // The dialog may be a brand-new window or the preloaded spare (whose page
-  // already exists and switches to #/video/…), so compare video dialogs only.
-  const before = new Set(appPages().filter((p) => p.url().includes("#/video/")));
+const r = await rig();
+let code = 1;
+/** Clicks, and times until a window shows `route` with `text` in it. */
+async function opening(name, limit, click, route, text) {
+  const spare = await until(() => r.window("spare"), 8000);
+  await record(spare);
+  await sleep(700); // it has loaded, and somebody takes a moment to find the button
   const t0 = Date.now();
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  let dialog, ms = null;
-  for (let i = 0; i < 300 && ms == null; i++) {
-    dialog = appPages().find((p) => !before.has(p) && p.url().includes("#/video/"));
-    if (dialog && process.env.DEBUG && !dialog.__seen) {
-      dialog.__seen = true;
-      console.log(`  dialog window showed the video route after ${Date.now() - t0} ms`);
-    }
-    if (dialog && (await dialog.evaluate(() => document.body.innerText.includes("Quality")).catch(() => false))) ms = Date.now() - t0;
-    else await sleep(50);
-  }
-  return { page, dialog, ms };
+  await click();
+  const w = await until(() => r.window(route), 8000, 5);
+  const shown = w && (await until(() => firstShown(w, route, text), 8000, 10));
+  const seen = await onScreen(t0);
+  check(name, !!shown && shown - t0 < limit, shown ? `there after ${seen ? `${seen - t0} ms, filled in after ` : ""}${shown - t0} ms` : "never");
+  return w;
 }
 
 try {
-  await setPrefetch(false);
-  const off = await clickToQualityList(4000);
-  check("quality list appears (advance lookup off)", off.ms != null, `${off.ms} ms after the click`);
-  await off.dialog?.close().catch(() => {});
-  await off.page.close();
+  await r.startBrowser();
 
-  await setPrefetch(true);
-  const on = await clickToQualityList(4000);
-  check("quality list appears (advance lookup on)", on.ms != null, `${on.ms} ms after the click`);
-  check("advance lookup makes the list appear faster", on.ms != null && off.ms != null && on.ms < off.ms / 2, `${off.ms} ms → ${on.ms} ms`);
+  // --- the page loads: Swoop looks the video up on its own
+  const page = await r.ctx.newPage();
+  await page.goto(`${BASE}/video-page?n=${Date.now()}`); // a new address: nothing is known about it
+  const loaded = Date.now();
+  await pointAt(page, "#v");
+  const known = await until(async () => (await panel(page))?.items.find((i) => i.startsWith("Best quality")), 15_000);
+  check("the video is looked up as soon as the page has loaded", !!known, `known ${Date.now() - loaded} ms later: ${known}`);
 
-  // Download it: the title has ’ and –.
-  await on.dialog.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.innerText.trim() === "Download").click());
-  let row;
-  for (let i = 0; i < 120; i++) {
-    const db = new DatabaseSync(join(DATA, "swoop.db"), { readOnly: true });
-    row = db.prepare("SELECT status, file_name, dest_dir, error FROM downloads WHERE kind = 'video' ORDER BY id DESC LIMIT 1").get();
-    db.close();
-    if (row && (row.status === "completed" || row.status === "failed")) break;
-    await sleep(500);
-  }
-  check("video with ’ and – in its title finishes as completed", row?.status === "completed", `${row?.status}: ${row?.file_name}${row?.error ? " | " + row.error : ""}`);
-  check("the file is on disk", !!row && existsSync(join(row.dest_dir, row.file_name)), row ? join(row.dest_dir, row.file_name) : "");
-  await on.page.close();
+  // --- its list opens on the page
+  let t0 = Date.now();
+  await (await panel(page)).press();
+  const open = await until(async () => {
+    const p = await panel(page);
+    return p.open && p.items.length > 1 ? p : null;
+  });
+  check("a click shows the qualities at once", !!open && Date.now() - t0 < 300, `${Date.now() - t0} ms: ${open?.items.join(" | ")}`);
+
+  // --- a quality: the download starts, with its own window ("Downloaded" is
+  // in it both while it runs and when it's done: this small one may be done first)
+  const w = await opening("a quality chosen: the download's window", 700, () => open.pick("Best quality"), "progress/", "Downloaded");
+  const row = await until(() => r.rows().find((d) => d.kind === "video" && ["completed", "failed"].includes(d.status)), 20_000);
+  check("a video with ’ and – in its title gets finished", row?.status === "completed", row?.error ?? row?.file_name);
+  check("and is on the disk, as an .mp4", !!row && row.file_name.endsWith("test.mp4") && exists(join(row.dest_dir, row.file_name)), row?.file_name);
+  await w?.close().catch(() => {});
+
+  // --- the big window, with everything there is to choose
+  await pointAt(page, "#v");
+  await until(async () => (await panel(page))?.visible);
+  await (await panel(page)).more();
+  const v = await opening("“More options…”: the video window", 700, async () => (await panel(page)).pick("More options"), "video/", "Best quality");
+  await v?.close().catch(() => {});
+
+  // --- a file
+  const files = await r.ctx.newPage();
+  await files.goto(`${BASE}/page`);
+  const c = await opening("a file clicked: “Download file info”", 700, () => files.click("#zip"), "capture/", "Start Download");
+  const name = c && (await until(() => c.evaluate(() => [...document.querySelectorAll("input")].map((i) => i.value).find((v) => v.endsWith("\\from-browser.zip"))), 2000, 5));
+  check("it knows what the file is called", !!name, name);
+  const early = await until(() => r.rows().find((d) => d.file_name === "from-browser.zip" && d.downloaded > 0), 5000);
+  check("and the file is on its way while it asks", !!early, `${early?.downloaded} bytes`);
+  t0 = Date.now();
+  await c?.getByRole("button", { name: "Start Download" }).click();
+  const p = c && (await until(() => (c.url().includes("#/progress/") ? c : null), 5000, 5));
+  check("Start Download: the window goes on as the progress window", !!p, `${Date.now() - t0} ms`);
+  await p?.close().catch(() => {});
+
+  // --- a site that locks its videos
+  const refused = await r.invoke("capture_url", { url: "https://www.netflix.com/watch/81234567" }).then(() => "", (e) => String(e));
+  check("a locked site says so at once", refused.includes("copy protection"), refused.split("\n")[0].slice(0, 90));
+
+  // --- the very first click, with Swoop closed
+  await r.quitApp();
+  await sleep(500);
+  t0 = Date.now();
+  await files.click("#zip");
+  await r.attachApp();
+  const cold = await until(() => r.window("capture/"), 10_000, 10);
+  await until(() => cold.evaluate(() => document.body.innerText.includes("Start Download")).catch(() => false), 10_000, 10);
+  check("with Swoop closed, the click starts it and asks", !!cold, `${Date.now() - t0} ms`);
+  code = summary();
 } finally {
-  await ctx.close().catch(() => {});
-  await app.close().catch(() => {});
-  await sleep(1000);
-  try {
-    rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
-  } catch {
-    /* Edge may still hold the throwaway profile for a moment */
-  }
+  await r.close();
 }
-const failed = results.filter((r) => !r).length;
-console.log(`\n${results.length - failed}/${results.length} passed`);
-process.exit(failed ? 1 : 0);
+process.exit(code);

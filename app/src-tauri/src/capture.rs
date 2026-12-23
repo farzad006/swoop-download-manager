@@ -8,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::manager::Manager;
-use crate::model::{Kind, NewDownload};
 use crate::video::BrowserCookie;
 use crate::windows;
 
@@ -34,6 +33,12 @@ pub struct DownloadCapture {
     /// Always ask, even when the "show dialog" option is off (context menu).
     #[serde(default)]
     pub force_dialog: bool,
+    /// Only copied to the clipboard: nothing is fetched before the user agrees.
+    #[serde(default)]
+    pub copied: bool,
+    /// The download behind the window that asks (see prompt.rs).
+    #[serde(default)]
+    pub download_id: Option<i64>,
 }
 
 impl DownloadCapture {
@@ -62,9 +67,12 @@ pub struct MediaStream {
     pub mime: Option<String>,
     #[serde(default)]
     pub size: Option<u64>,
+    /// The page's player has this very address open.
+    #[serde(default)]
+    pub playing: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoCapture {
     pub page_url: String,
@@ -76,6 +84,19 @@ pub struct VideoCapture {
     pub cookies: Vec<BrowserCookie>,
     #[serde(default)]
     pub user_agent: Option<String>,
+    /// The quality picked on the page (`best`, `h720`, `audio`), or `ask` for
+    /// the window with all options; without it the setting decides.
+    #[serde(default)]
+    pub choice: Option<String>,
+    /// The page's player asked the browser to decrypt the video (DRM).
+    #[serde(default)]
+    pub protected: bool,
+    /// The user asked for the qualities: look it up now, whatever the settings say.
+    #[serde(default)]
+    pub wanted: bool,
+    /// The failed download that what's picked in the window takes the place of.
+    #[serde(default)]
+    pub replaces: Option<i64>,
 }
 
 impl VideoCapture {
@@ -100,6 +121,9 @@ pub struct Link {
 #[serde(rename_all = "camelCase")]
 pub struct LinksCapture {
     pub page_url: String,
+    /// Typed into "Add URL": all of them are wanted.
+    #[serde(default)]
+    pub typed: bool,
     pub links: Vec<Link>,
     #[serde(default)]
     pub cookies: Option<String>,
@@ -125,101 +149,74 @@ pub async fn handle_browser(mgr: &Arc<Manager>, v: Value) -> Value {
             json!({ "ok": true, "app": "Swoop", "version": env!("CARGO_PKG_VERSION") })
         }
         Some("video-prefetch") => {
-            // The "Download this video" button just appeared: look the video up now.
+            // The page shows a video: look it up now, ahead of the click.
             match serde_json::from_value::<VideoCapture>(v) {
                 Ok(cap) => {
-                    mgr.prefetch_video(cap);
-                    json!({ "ok": true })
+                    let mut known = mgr.prefetch_video(cap);
+                    known["ok"] = true.into();
+                    known
                 }
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
         }
         Some("config") => {
-            let s = mgr.settings();
-            json!({
-                "ok": true,
-                "captureExtensions": s.capture_extensions,
-                "excludedSites": s.excluded_sites,
-                "minSizeKb": s.capture_min_size_kb,
-                "videoPanel": s.video_panel,
-            })
+            let mut config = mgr.browser_config();
+            config["ok"] = true.into();
+            config
         }
         Some(_) => match serde_json::from_value::<Pending>(v) {
-            Ok(p) => {
-                capture(mgr, p).await;
-                json!({ "ok": true })
-            }
+            Ok(p) => match capture(mgr, p) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "ok": false, "running": true, "error": e }),
+            },
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         },
         None => json!({ "ok": false, "error": "missing message type" }),
     }
 }
 
-pub async fn capture(mgr: &Arc<Manager>, p: Pending) {
-    if let Pending::Video(cap) = &p {
-        let action = mgr.settings().video_click_action;
-        if action != "ask" && !action.is_empty() {
-            mgr.quick_video(cap.clone(), action);
-            return;
-        }
-    }
-    if let Pending::Download(d) = &p {
-        if !mgr.settings().show_capture_dialog && !d.force_dialog {
-            if let Err(e) = quick_add(mgr, d).await {
-                log::warn!("capture failed: {e}");
+/// Something to download: starts it, or opens the window that asks about it.
+/// Quick in either case; windows open on their own. An error is for the user.
+pub fn capture(mgr: &Arc<Manager>, p: Pending) -> Result<(), String> {
+    let failed = |e: anyhow::Error| e.to_string();
+    let (route, pending) = match p {
+        Pending::Video(cap) => {
+            if let Some(site) = crate::video::locked_site(&cap.page_url) {
+                return Err(crate::video::locked_message(site));
             }
-            return;
+            let action = cap.choice.clone().unwrap_or_else(|| mgr.settings().video_click_action);
+            if action != "ask" && !action.is_empty() {
+                return mgr.quick_video(cap, action).map(|_| ()).map_err(failed);
+            }
+            ("video", Pending::Video(cap))
         }
-    }
-    let route = match &p {
-        Pending::Download(_) => "capture",
-        Pending::Video(_) => "video",
-        Pending::Links(_) => "grabber",
+        Pending::Download(mut d) => {
+            if !mgr.settings().show_capture_dialog && !d.force_dialog {
+                let (new, guessed) = crate::prompt::as_download(mgr, &d);
+                return mgr.add_as(new, guessed, true, true).map(|_| ()).map_err(failed);
+            }
+            d.download_id = Some(mgr.propose(&d, !d.copied).map_err(failed)?);
+            ("capture", Pending::Download(d))
+        }
+        links => ("grabber", links),
     };
-    let token = mgr.put_pending(p);
-    if let Err(e) = windows::open_dialog(&mgr.app, route, &token) {
-        log::warn!("couldn't open {route} window: {e}");
-    }
-}
-
-/// Adds and starts a captured download without asking.
-async fn quick_add(mgr: &Arc<Manager>, d: &DownloadCapture) -> anyhow::Result<()> {
-    let headers = d.headers();
-    let probed = tokio::time::timeout(Duration::from_secs(15), probe_refused(mgr, &d.url, &headers)).await.ok().and_then(Result::ok);
-    let file_name = d
-        .file_name
-        .clone()
-        .filter(|n| !n.is_empty())
-        .or_else(|| probed.as_ref().map(|p| p.file_name.clone()))
-        .map(|n| swoop_engine::sanitize_file_name(&n))
-        .unwrap_or_else(|| "download".into());
-    let (category, dir) = mgr.placement_for(&file_name);
-    mgr.add(
-        NewDownload {
-            url: d.url.clone(),
-            page_url: d.page_url.clone(),
-            file_name,
-            dest_dir: dir.to_string_lossy().into_owned(),
-            category,
-            size: probed.as_ref().and_then(|p| p.size).or(d.file_size),
-            headers,
-            kind: Kind::Http,
-            video_format: None,
-            cookies_file: None,
-            queue_id: None,
-            description: String::new(),
-            resumable: probed.map(|p| p.resumable).unwrap_or(false),
-        },
-        true,
-    )?;
+    let token = mgr.put_pending(pending);
+    let app = mgr.app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = windows::open_dialog(&app, route, &token) {
+            log::warn!("couldn't open {route} window: {e}");
+        }
+    });
     Ok(())
 }
 
-pub async fn probe(mgr: &Manager, url: &str, headers: &[(String, String)]) -> Result<swoop_engine::Probe, String> {
-    let s = mgr.settings();
-    let opts = swoop_engine::Options { proxy: s.proxy.filter(|p| !p.trim().is_empty()), ..Default::default() };
-    let client = swoop_engine::build_client(&opts).map_err(|e| e.to_string())?;
+async fn probe(proxy: Option<&str>, url: &str, headers: &[(String, String)]) -> Result<swoop_engine::Probe, String> {
+    let client = client(proxy).map_err(|e| e.to_string())?;
     swoop_engine::probe(&client, url, &swoop_engine::header_map(headers)).await.map_err(|e| e.to_string())
+}
+
+fn client(proxy: Option<&str>) -> swoop_engine::Result<swoop_engine::Client> {
+    swoop_engine::client_for(&swoop_engine::Options { proxy: proxy.map(str::to_owned), ..Default::default() })
 }
 
 /// The video files a page links to (see `video::videos_in_page`), best
@@ -227,9 +224,7 @@ pub async fn probe(mgr: &Manager, url: &str, headers: &[(String, String)]) -> Re
 /// (mydaddy.cc) answer "This domain has been blocked" without one. A dropped
 /// connection is tried again; the whole thing takes 24 seconds at most.
 pub async fn page_videos(mgr: &Manager, page_url: &str, headers: &[(String, String)]) -> Vec<String> {
-    let s = mgr.settings();
-    let opts = swoop_engine::Options { proxy: s.proxy.filter(|p| !p.trim().is_empty()), ..Default::default() };
-    let Ok(client) = swoop_engine::build_client(&opts) else { return vec![] };
+    let Ok(client) = client(mgr.settings().proxy()) else { return vec![] };
     let mut headers = headers.to_vec();
     for _ in 0..3 {
         let map = swoop_engine::header_map(&headers);
@@ -251,34 +246,44 @@ pub async fn page_videos(mgr: &Manager, page_url: &str, headers: &[(String, Stri
 
 /// `probe`, once more without the Referer when the answer is a refusal or a
 /// web page instead of the file (see `Manager::run_http_refused`).
-pub async fn probe_refused(mgr: &Manager, url: &str, headers: &[(String, String)]) -> Result<swoop_engine::Probe, String> {
-    let first = probe(mgr, url, headers).await;
+pub async fn probe_refused(proxy: Option<&str>, url: &str, headers: &[(String, String)]) -> Result<swoop_engine::Probe, String> {
+    let first = probe(proxy, url, headers).await;
     let bad = match &first {
         Ok(p) => p.content_type.as_deref().is_some_and(|t| t.starts_with("text/")),
         Err(e) => e.contains("(HTTP 403)"),
     };
     match crate::manager::without_referer(headers) {
-        Some(bare) if bad => probe(mgr, url, &bare).await.or(first),
+        Some(bare) if bad => probe(proxy, url, &bare).await.or(first),
         _ => first,
     }
 }
 
 /// When yt-dlp can't read a video page, look for the video files written into
-/// it ourselves. Each file is probed for its size (8 seconds for all of them;
-/// the rest are listed without a size); HTML answers (dead links) are dropped.
+/// it ourselves. They're asked for their size side by side (one that takes over
+/// 5 seconds is listed without); dead links are dropped.
 pub async fn videos_on_page(mgr: &Manager, cap: &VideoCapture) -> Vec<MediaStream> {
     let headers = cap.headers();
     let found = page_videos(mgr, &cap.page_url, &headers).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let checks: Vec<_> = found
+        .into_iter()
+        .take(6)
+        .map(|url| {
+            let (settings, headers) = (mgr.settings(), headers.clone());
+            tokio::spawn(async move {
+                let probed = tokio::time::timeout(Duration::from_secs(5), probe_refused(settings.proxy(), &url, &headers)).await;
+                let (size, mime) = match probed {
+                    Ok(Ok(p)) if p.content_type.as_deref().is_some_and(|t| t.starts_with("text/")) => return None,
+                    Ok(Err(e)) if e.contains("HTTP 4") => return None,
+                    Ok(Ok(p)) => (p.size, p.content_type),
+                    _ => (None, None),
+                };
+                Some(MediaStream { url, kind: "file".into(), mime, size, playing: false })
+            })
+        })
+        .collect();
     let mut out = Vec::new();
-    for url in found.into_iter().take(6) {
-        let probed = tokio::time::timeout_at(deadline, probe_refused(mgr, &url, &headers)).await;
-        let (size, mime) = match probed {
-            Ok(Ok(p)) if p.content_type.as_deref().is_some_and(|t| t.starts_with("text/")) => continue,
-            Ok(Ok(p)) => (p.size, p.content_type),
-            _ => (None, None),
-        };
-        out.push(MediaStream { url, kind: "file".into(), mime, size });
+    for c in checks {
+        out.extend(c.await.ok().flatten());
     }
     out
 }

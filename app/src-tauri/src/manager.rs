@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use serde_json::{Value, json};
 use swoop_engine::{CancellationToken, Options, RateLimiter, Request, Status};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
@@ -59,6 +60,16 @@ struct Active {
     queue: Option<i64>,
 }
 
+/// Where looking for a captured video ended (see `Manager::find_video`).
+enum Found {
+    /// yt-dlp can read it.
+    Video(DownloadRecord),
+    /// It can't, but there's a plain file: the one the browser is playing, or
+    /// one the page links to.
+    File(DownloadRecord),
+    Paused,
+}
+
 pub struct Manager {
     pub app: AppHandle,
     pub data_dir: PathBuf,
@@ -70,14 +81,30 @@ pub struct Manager {
     pub pending: Mutex<HashMap<String, Pending>>,
     /// Browsers ticked in the installer, handed to the first-run welcome.
     pub browser_selection: Mutex<Vec<String>>,
-    /// Video lookups, remembered for 10 minutes (see `prefetch_video`).
+    /// Video lookups, remembered for an hour (see `prefetch_video`).
     pub video_cache: video::InfoCache,
-    /// At most two lookups run in advance at once.
+    /// Pages yt-dlp just failed to read, and why (see `find_video`).
+    unreadable: Mutex<HashMap<String, (Instant, String)>>,
+    /// At most four lookups run in advance at once.
     prefetch_slots: Arc<tokio::sync::Semaphore>,
     prefetch_waiting: AtomicUsize,
     gate: Mutex<Gate>,
     /// Rung when a place in `gate` frees up (or the limit changes).
     gate_opened: tokio::sync::Notify,
+    /// What the browser extension is told as it happens, one JSON line each
+    /// (see ipc.rs).
+    pub events: tokio::sync::broadcast::Sender<String>,
+    /// Swoop is quitting: it takes nothing more from the browsers.
+    pub closing: CancellationToken,
+    /// What the browser said about each video download that isn't finished, and
+    /// whether its video still has to be found (see `quick_video`).
+    captures: Mutex<HashMap<i64, (VideoCapture, bool)>>,
+    /// Downloads the list doesn't show: ones the user is still deciding on
+    /// (see prompt.rs) and ones being deleted.
+    hidden: Mutex<HashSet<i64>>,
+    undecided: Mutex<HashSet<i64>>,
+    /// Downloads named after their address only; the server's name replaces it.
+    pub(crate) unnamed: Mutex<HashSet<i64>>,
 }
 
 impl Manager {
@@ -101,11 +128,18 @@ impl Manager {
             global_limiter,
             pending: Mutex::new(HashMap::new()),
             browser_selection: Mutex::new(Vec::new()),
-            video_cache: video::InfoCache::new(Duration::from_secs(600)),
-            prefetch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            video_cache: video::InfoCache::new(video::LOOKUP_REUSE),
+            unreadable: Default::default(),
+            prefetch_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             prefetch_waiting: Default::default(),
             gate: Default::default(),
             gate_opened: tokio::sync::Notify::new(),
+            events: tokio::sync::broadcast::channel(64).0,
+            closing: CancellationToken::new(),
+            captures: Default::default(),
+            hidden: Default::default(),
+            undecided: Default::default(),
+            unnamed: Default::default(),
         }))
     }
 
@@ -120,10 +154,37 @@ impl Manager {
     pub fn save_settings(&self, s: Settings) -> Result<()> {
         self.db().save_settings(&s)?;
         self.global_limiter.set_rate(s.speed_limit_kbps * 1024);
-        *self.settings.write().unwrap() = s;
+        let old = std::mem::replace(&mut *self.settings.write().unwrap(), s);
+        let new = self.settings();
+        if old.prefer_mp4 != new.prefer_mp4 || old.proxy() != new.proxy() {
+            // What was looked up in advance was looked up the other way.
+            video::forget_lookups();
+            self.video_cache.forget_all();
+        }
         // A higher limit may let waiting downloads start.
         self.gate_opened.notify_waiters();
+        self.tell_browsers(json!({ "event": "config", "config": self.browser_config() }));
+        let _ = self.app.emit("settings-changed", ());
         Ok(())
+    }
+
+    fn tell_browsers(&self, event: Value) {
+        // Fails only when no browser is listening.
+        let _ = self.events.send(event.to_string());
+    }
+
+    /// The settings the browser extension goes by.
+    pub fn browser_config(&self) -> Value {
+        let s = self.settings();
+        json!({
+            "captureExtensions": s.capture_extensions,
+            "excludedSites": s.excluded_sites,
+            "minSizeKb": s.capture_min_size_kb,
+            "videoPanel": s.video_panel,
+            "videoClickAction": s.video_click_action,
+            "videoPrefetch": s.video_prefetch,
+            "startWithBrowser": s.start_with_browser,
+        })
     }
 
     /// The extension reported in from a browser: remember it and tell the setup window.
@@ -141,26 +202,79 @@ impl Manager {
         (category.to_string(), folder_for(Path::new(&s.download_root), category, s.use_category_folders))
     }
 
+    /// The downloads to show (see `hidden`).
     pub fn list(&self) -> Result<Vec<DownloadRecord>> {
-        self.db().list()
+        let mut all = self.db().list()?;
+        let hidden = self.hidden.lock().unwrap();
+        all.retain(|d| !hidden.contains(&d.id));
+        Ok(all)
+    }
+
+    pub fn anything_active(&self) -> bool {
+        !self.active.lock().unwrap().is_empty()
+    }
+
+    /// Whether yt-dlp is needed right now or was a moment ago.
+    pub fn videos_busy(&self) -> bool {
+        let active: Vec<i64> = self.active.lock().unwrap().keys().copied().collect();
+        crate::worker::quiet_for().is_some_and(|q| q < Duration::from_secs(60))
+            || active.into_iter().any(|id| matches!(self.db().get(id), Ok(Some(d)) if d.kind == Kind::Video))
     }
 
     pub fn is_active(&self, id: i64) -> bool {
         self.active.lock().unwrap().contains_key(&id)
     }
 
-    fn emit_record(&self, id: i64) {
-        if let Ok(Some(rec)) = self.db().get(id) {
+    pub(crate) fn emit_record(&self, id: i64) {
+        let rec = self.db().get(id);
+        if let Ok(Some(mut rec)) = rec {
+            rec.hidden = self.is_hidden(id);
             let _ = self.app.emit("download-updated", rec);
         }
     }
 
+    pub fn is_hidden(&self, id: i64) -> bool {
+        self.hidden.lock().unwrap().contains(&id)
+    }
+
+    pub fn is_undecided(&self, id: i64) -> bool {
+        self.undecided.lock().unwrap().contains(&id)
+    }
+
+    /// Keeps a download out of the list until the user has decided on it.
+    pub(crate) fn hide(&self, id: i64) {
+        self.hidden.lock().unwrap().insert(id);
+        self.set_undecided(id, true);
+    }
+
+    pub(crate) fn unhide(&self, id: i64) {
+        self.hidden.lock().unwrap().remove(&id);
+        self.set_undecided(id, false);
+    }
+
+    fn set_undecided(&self, id: i64, on: bool) {
+        let mut u = self.undecided.lock().unwrap();
+        if if on { u.insert(id) } else { u.remove(&id) } {
+            let ids: Vec<i64> = u.iter().copied().collect();
+            let _ = self.db().save_undecided(&ids);
+        }
+    }
+
     pub fn add(self: &Arc<Self>, nd: NewDownload, start: bool) -> Result<i64> {
+        self.add_as(nd, false, start, true)
+    }
+
+    /// `guessed`: the name comes from the address alone; the server's own name
+    /// replaces it (and decides the folder). `show`: with a progress window.
+    pub fn add_as(self: &Arc<Self>, nd: NewDownload, guessed: bool, start: bool, show: bool) -> Result<i64> {
         let status = if nd.queue_id.is_some() && !start { Status::Queued } else { Status::Paused };
         let id = self.db().insert(&nd, status)?;
+        if guessed {
+            self.unnamed.lock().unwrap().insert(id);
+        }
         self.emit_record(id);
         if start {
-            self.start(id, true)?;
+            self.start(id, show)?;
         } else if let Some(q) = nd.queue_id {
             if self.running_queues.lock().unwrap().contains(&q) {
                 self.pump();
@@ -173,7 +287,7 @@ impl Manager {
         self.start_inner(id, show_window, None)
     }
 
-    fn start_inner(self: &Arc<Self>, id: i64, show_window: bool, queue: Option<i64>) -> Result<()> {
+    pub(crate) fn start_inner(self: &Arc<Self>, id: i64, show_window: bool, queue: Option<i64>) -> Result<()> {
         let rec = self.db().get(id)?.ok_or_else(|| anyhow!("download {id} not found"))?;
         if rec.status == Status::Completed {
             return Ok(());
@@ -218,7 +332,7 @@ impl Manager {
                     }
                     r => r,
                 },
-                Kind::Video => me.run_video(&rec, cancel).await,
+                Kind::Video => me.run_captured(&rec, cancel).await,
             };
             me.finish(&rec, result);
         });
@@ -257,20 +371,48 @@ impl Manager {
         let _ = self.app.emit("progress", ev);
     }
 
-    async fn run_http(&self, rec: &DownloadRecord, cancel: CancellationToken) -> Result<Finish> {
+    /// Names and places a download that so far only had a name guessed from its
+    /// address, now that the server has said what the file is called.
+    fn place_named(&self, id: i64, name: &str) -> Option<(PathBuf, String)> {
+        self.unnamed.lock().unwrap().remove(&id);
+        let mut rec = self.db().get(id).ok().flatten()?;
+        // "setup.zip" says more than what some servers redirect it to ("a81f",
+        // "get.php").
+        let says_nothing = |n: &str| Path::new(n).extension().is_none_or(|e| ["php", "asp", "aspx", "jsp", "cgi"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let name = if says_nothing(name) && category_for(&rec.file_name) != "General" { rec.file_name.clone() } else { name.to_string() };
+        let name = name.as_str();
+        let guess = self.placement_for(&rec.file_name);
+        // A folder the user picked meanwhile stays.
+        let (category, dir) = if Path::new(&rec.dest_dir) == guess.1 { self.placement_for(name) } else { (rec.category.clone(), PathBuf::from(&rec.dest_dir)) };
+        rec.file_name = name.to_string();
+        rec.dest_dir = dir.to_string_lossy().into_owned();
+        let running: HashSet<i64> = self.active.lock().unwrap().keys().copied().collect();
+        let name = free_file_name(&self.db(), &rec, &running);
+        self.db().set_place(id, &name, &rec.dest_dir, &category).ok()?;
+        self.emit_record(id);
+        Some((dir, name))
+    }
+
+    async fn run_http(self: &Arc<Self>, rec: &DownloadRecord, cancel: CancellationToken) -> Result<Finish> {
         let s = self.settings();
+        let guessed = self.unnamed.lock().unwrap().contains(&rec.id);
+        let place: Option<swoop_engine::Place> = guessed.then(|| {
+            let (me, id) = (self.clone(), rec.id);
+            Arc::new(move |name: &str| me.place_named(id, name)) as swoop_engine::Place
+        });
         let opts = Options {
             connections: s.connections.clamp(1, 32),
             max_retries: s.max_retries,
-            proxy: s.proxy.clone().filter(|p| !p.trim().is_empty()),
+            proxy: s.proxy().map(str::to_owned),
             global_limiter: Some(self.global_limiter.clone()),
+            place,
             ..Default::default()
         };
         let req = Request {
             url: rec.url.clone(),
             headers: rec.headers.clone(),
             dest_dir: PathBuf::from(&rec.dest_dir),
-            file_name: Some(rec.file_name.clone()),
+            file_name: (!guessed).then(|| rec.file_name.clone()),
         };
         let handle = swoop_engine::start_with_cancel(req, opts, cancel);
         let mut rx = handle.progress.clone();
@@ -325,7 +467,7 @@ impl Manager {
     /// 2026-12) refuses its own video links when a request carries the page as
     /// Referer but doesn't look exactly like a browser; the same link without
     /// a Referer works. A download that only works that way keeps it.
-    async fn run_http_refused(&self, rec: &DownloadRecord, cancel: CancellationToken) -> Result<Finish> {
+    async fn run_http_refused(self: &Arc<Self>, rec: &DownloadRecord, cancel: CancellationToken) -> Result<Finish> {
         match self.run_http(rec, cancel.clone()).await {
             Err(e) if refused(&e.to_string()) => {
                 let Some(headers) = without_referer(&rec.headers) else { return Err(e) };
@@ -374,7 +516,9 @@ impl Manager {
     /// download as it was.
     async fn refresh_from_page(&self, rec: &DownloadRecord) -> Option<DownloadRecord> {
         let page = rec.page_url.as_deref().filter(|p| *p != rec.url && p.starts_with("http"))?;
-        let info = video::info(page, &rec.headers, rec.cookies_file.as_deref()).await.ok()?;
+        let s = self.settings();
+        let access = video::Access { headers: &rec.headers, cookies_file: rec.cookies_file.as_deref(), proxy: s.proxy(), prefer_mp4: s.prefer_mp4 };
+        let info = video::info(page, access).await.ok()?;
         let choice = video::height_hint(&rec.url)
             .map(|h| format!("h{h}"))
             .filter(|c| info.choices.iter().any(|x| &x.id == c))
@@ -382,6 +526,98 @@ impl Manager {
         self.db().to_video(rec.id, page, &choice).ok()?;
         self.emit_record(rec.id);
         self.db().get(rec.id).ok().flatten()
+    }
+
+    /// A video download. If the browser only just handed it over, its video is
+    /// found first (usually known already, see `prefetch_video`).
+    async fn run_captured(self: &Arc<Self>, rec: &DownloadRecord, cancel: CancellationToken) -> Result<Finish> {
+        let to_find = self.captures.lock().unwrap().get(&rec.id).filter(|(_, to_find)| *to_find).map(|(cap, _)| cap.clone());
+        // Kept when it fails, so that Try again and More options can use it.
+        let found = match to_find {
+            Some(cap) => self.find_video(rec, &cap, &cancel).await?,
+            None => Found::Video(rec.clone()),
+        };
+        if let Some((_, to_find)) = self.captures.lock().unwrap().get_mut(&rec.id).filter(|_| !matches!(found, Found::Paused)) {
+            *to_find = false;
+        }
+        match found {
+            Found::Video(found) => self.run_video(&found, cancel).await,
+            Found::File(found) => self.run_http_refused(&found, cancel).await,
+            Found::Paused => Ok(Finish::Paused { downloaded: rec.downloaded, total: rec.size }),
+        }
+    }
+
+    fn emit_phase(&self, id: i64, phase: &str) {
+        self.emit_progress(ProgressEvent {
+            id,
+            status: Status::Downloading,
+            downloaded: 0,
+            total: None,
+            speed: 0.0,
+            eta_secs: None,
+            connections: 0,
+            segments: vec![],
+            file_name: None,
+            phase: Some(phase.into()),
+            error: None,
+        });
+    }
+
+    /// Finds the video a page showed: its title, address and size. When yt-dlp
+    /// can't read the page, a plain video file will do: the one the browser is
+    /// playing, else one written into the page.
+    async fn find_video(&self, rec: &DownloadRecord, cap: &VideoCapture, cancel: &CancellationToken) -> Result<Found> {
+        self.emit_phase(rec.id, "Looking");
+        let find = async {
+            let playing = video::playing_file(&cap.streams).cloned();
+            // Looked up in advance without luck: no point in asking again when
+            // there's a file to take instead.
+            let known = self.unreadable.lock().unwrap().get(&cap.page_url).filter(|(at, _)| at.elapsed() < Duration::from_secs(300)).map(|(_, e)| e.clone());
+            let found = match known.filter(|_| playing.is_some()) {
+                Some(e) => Err(e),
+                None => self.video_info(cap, rec.cookies_file.as_deref()).await,
+            };
+            match found {
+                Ok(found) => Ok(found),
+                Err(e) if video::is_locked(&e) => Err((e, None)),
+                Err(e) if playing.is_some() => Err((e, playing)),
+                Err(e) => Err((e, crate::capture::videos_on_page(self, cap).await.into_iter().next())),
+            }
+        };
+        let found = tokio::select! {
+            _ = cancel.cancelled() => return Ok(Found::Paused),
+            f = find => f,
+        };
+        let db = self.db();
+        let found = match found {
+            Ok((info, source)) => {
+                let choice = video::choice_for(&info, rec.video_format.as_deref().unwrap_or("best"));
+                // Named after the page's tab until now, unless it's a resumed one.
+                if rec.downloaded == 0 {
+                    db.set_file(rec.id, &video::file_name_for(&info.title, choice.and_then(|c| c.ext.as_deref()).unwrap_or("mp4")), None)?;
+                }
+                db.set_url(rec.id, &source, None)?;
+                db.set_progress(rec.id, rec.downloaded, choice.and_then(|c| c.size))?;
+                Found::Video
+            }
+            Err((_, Some(file))) => {
+                let mut headers = cap.headers();
+                if let Some(c) = crate::capture::cookie_header_for(&file.url, &cap.cookies) {
+                    headers.push(("Cookie".into(), c));
+                }
+                let title = cap.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&rec.file_name);
+                db.to_file(rec.id, &file.url, &headers, &video::file_name_for(title, video::file_ext(&file.url)), file.size)?;
+                Found::File
+            }
+            Err((e, None)) => return Err(anyhow!(e)),
+        };
+        let now = db.get(rec.id)?.ok_or_else(|| anyhow!("This download is gone."))?;
+        drop(db);
+        self.emit_record(rec.id);
+        Ok(match found(now) {
+            Found::File(rec) => Found::File(self.with_free_name(rec)),
+            f => f,
+        })
     }
 
     async fn run_video(&self, rec: &DownloadRecord, cancel: CancellationToken) -> Result<Finish> {
@@ -401,7 +637,7 @@ impl Manager {
             .page_url
             .as_deref()
             .and_then(|page| self.video_cache.peek(page))
-            .and_then(|info| info.choices.into_iter().find(|c| Some(c.id.as_str()) == rec.video_format.as_deref()))
+            .and_then(|(info, _)| info.choices.into_iter().find(|c| Some(c.id.as_str()) == rec.video_format.as_deref()))
             .and_then(|c| c.size)
             .or(rec.size);
         if let (Some(size), Some(free)) = (expected, video::free_space(dir)) {
@@ -420,12 +656,21 @@ impl Manager {
             prefer_mp4: s.prefer_mp4,
             connections: s.connections,
             speed_limit_kbps: s.speed_limit_kbps,
-            proxy: s.proxy.as_deref().filter(|p| !p.trim().is_empty()),
+            limiter: Some(self.global_limiter.clone()),
+            proxy: s.proxy(),
         };
         let id = rec.id;
-        let mut last = video::VideoProgress::default();
+        let mut last = video::VideoProgress { downloaded: rec.downloaded, total: rec.size, ..Default::default() };
         let mut last_db = Instant::now() - Duration::from_secs(10);
-        let result = video::download(job, cancel, |vp| {
+        let result = video::download(job, cancel, |mut vp| {
+            // Starting and joining it say nothing about how much there is; when
+            // it's being joined, all of it is here.
+            if vp.phase.is_some() && vp.downloaded == 0 {
+                (vp.downloaded, vp.total) = (last.downloaded, last.total);
+                if vp.phase.as_deref() == Some("Processing") {
+                    vp.downloaded = last.total.unwrap_or(last.downloaded);
+                }
+            }
             if last_db.elapsed() > Duration::from_secs(2) {
                 let _ = self.db().set_progress(id, vp.downloaded, vp.total);
                 last_db = Instant::now();
@@ -437,8 +682,8 @@ impl Manager {
                 total: vp.total,
                 speed: vp.speed,
                 eta_secs: vp.eta_secs,
-                connections: 0,
-                segments: vec![],
+                connections: vp.connections,
+                segments: vp.segments.clone(),
                 file_name: None,
                 phase: vp.phase.clone(),
                 error: None,
@@ -448,6 +693,7 @@ impl Manager {
         .await;
         match result {
             Ok(Some(path)) => {
+                let path = video::named_by_content(path);
                 let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(last.downloaded);
                 if let Some(c) = &rec.cookies_file {
                     let _ = std::fs::remove_file(c);
@@ -456,10 +702,10 @@ impl Manager {
             }
             Ok(None) => Ok(Finish::Paused { downloaded: last.downloaded, total: last.total }),
             Err(e) if video::is_postprocess_failure(&e) => {
-                // Joining failed, usually for lack of space. yt-dlp leaves its
-                // half-joined `<stem>.temp.*` behind: useless, and as big as the
-                // video, so give that space back. The downloaded pieces stay
-                // so Try again only has to join them.
+                // The disk is full, or joining failed for another reason. yt-dlp
+                // leaves its half-joined `<stem>.temp.*` behind: useless, and as
+                // big as the video, so give that space back. The downloaded
+                // pieces stay, so Try again carries on from there.
                 let temp = format!("{stem}.temp.");
                 for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                     if f.file_name().to_string_lossy().starts_with(&temp) {
@@ -490,9 +736,9 @@ impl Manager {
                 let _ = db.set_progress(id, *bytes, Some(*bytes));
                 let _ = db.set_status(id, Status::Completed, None);
                 drop(db);
-                crate::notify::download_complete(&self.app, &name, path.clone());
-                if self.settings().scan_downloads && worth_scanning(path) {
-                    self.scan(id, path.clone());
+                self.captures.lock().unwrap().remove(&id);
+                if !self.is_hidden(id) {
+                    self.announce(id, path);
                 }
                 (Status::Completed, None)
             }
@@ -524,6 +770,17 @@ impl Manager {
         });
         self.emit_record(id);
         self.pump();
+    }
+
+    /// A finished file is where the user wants it: says so, and has it scanned
+    /// if they want that. For one that finished while they were still being
+    /// asked about it, this comes after the answer.
+    pub(crate) fn announce(self: &Arc<Self>, id: i64, path: &Path) {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::notify::download_complete(&self.app, &name, path.to_path_buf());
+        if self.settings().scan_downloads && worth_scanning(path) {
+            self.scan(id, path.to_path_buf());
+        }
     }
 
     /// Has Windows Defender scan a finished file (in the background). If it
@@ -559,48 +816,33 @@ impl Manager {
 
     /// Removes a download from the list, optionally deleting its file(s).
     pub fn delete(self: &Arc<Self>, id: i64, delete_files: bool) -> Result<()> {
-        let rec = self.db().get(id)?.ok_or_else(|| anyhow!("download {id} not found"))?;
-        self.pause(id);
-        self.db().delete(id)?;
+        self.db().get(id)?.ok_or_else(|| anyhow!("download {id} not found"))?;
+        if !self.is_active(id) {
+            self.forget(id, delete_files);
+            let _ = self.app.emit("download-removed", id);
+            return Ok(());
+        }
+        // Out of sight at once; the rest once the transfer has let go of the
+        // file, when it's also certain whether it was finished.
+        self.hidden.lock().unwrap().insert(id);
         let _ = self.app.emit("download-removed", id);
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
-            // Wait for the transfer to let go of the file before deleting it.
-            for _ in 0..50 {
-                if !me.is_active(id) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            let base = Path::new(&rec.dest_dir).join(&rec.file_name);
-            let mut doomed = vec![append(&base, ".part"), append(&base, ".part.meta")];
-            if delete_files {
-                doomed.push(base.clone());
-            }
-            if rec.kind == Kind::Video {
-                // yt-dlp leaves <stem>.<fmt>.<ext>.part pieces behind.
-                if let (Some(stem), Ok(rd)) = (base.file_stem(), std::fs::read_dir(&rec.dest_dir)) {
-                    let stem = stem.to_string_lossy().into_owned();
-                    for e in rd.flatten() {
-                        let n = e.file_name().to_string_lossy().into_owned();
-                        if n.starts_with(&stem) && (n.ends_with(".part") || n.ends_with(".ytdl")) {
-                            doomed.push(e.path());
-                        }
-                        // The pieces of a stream Swoop fetched itself (see hls.rs).
-                        if n == format!("{stem}.hls.part") && e.path().is_dir() {
-                            let _ = std::fs::remove_dir_all(e.path());
-                        }
-                    }
-                }
-                if let Some(c) = &rec.cookies_file {
-                    doomed.push(PathBuf::from(c));
-                }
-            }
-            for p in doomed {
-                let _ = std::fs::remove_file(p);
-            }
+            me.stop_and_wait(id).await;
+            me.forget(id, delete_files);
         });
         Ok(())
+    }
+
+    fn forget(&self, id: i64, delete_files: bool) {
+        let rec = self.db().get(id);
+        if let Ok(Some(rec)) = rec {
+            let _ = self.db().delete(id);
+            crate::prompt::remove_files(&rec, delete_files);
+        }
+        self.captures.lock().unwrap().remove(&id);
+        self.unnamed.lock().unwrap().remove(&id);
+        self.unhide(id);
     }
 
     /// Points an existing download at a fresh URL (expired links), keeping progress.
@@ -645,7 +887,7 @@ impl Manager {
             let Some(q) = queues.iter().find(|q| q.id == qid) else { continue };
             let in_flight = self.active.lock().unwrap().values().filter(|a| a.queue == Some(qid)).count();
             let pending: Vec<i64> =
-                self.db().queue_pending(qid).unwrap_or_default().into_iter().filter(|id| !self.is_active(*id)).collect();
+                self.db().queue_pending(qid).unwrap_or_default().into_iter().filter(|id| !self.is_active(*id) && !self.is_hidden(*id)).collect();
             if pending.is_empty() && in_flight == 0 {
                 self.running_queues.lock().unwrap().remove(&qid);
                 let _ = self.app.emit("queues-changed", ());
@@ -671,12 +913,39 @@ impl Manager {
         Some(p.to_string_lossy().into_owned())
     }
 
+    /// What's already known about the video a page shows, if anything.
+    fn known_video(&self, cap: &VideoCapture) -> Option<(video::VideoInfo, String)> {
+        let found = self.video_cache.peek(&cap.page_url)?;
+        if self.is_other_video(cap, &found.1) {
+            self.video_cache.forget(&cap.page_url);
+            return None;
+        }
+        Some(found)
+    }
+
+    /// Whether something read from a stream belongs to another video than the
+    /// one asked about: on pages that play one video after another under the
+    /// same address, a stream that's new since then tells.
+    fn is_other_video(&self, cap: &VideoCapture, source: &str) -> bool {
+        let first = cap.streams.iter().find(|s| s.kind == "hls" || s.kind == "dash");
+        source != cap.page_url && first.is_some_and(|s| !self.video_cache.knew(&cap.page_url, &s.url))
+    }
+
     /// A page's video info, from the cache when it was looked up in advance
     /// (or waiting for that lookup if it's still running).
     pub async fn video_info(&self, cap: &VideoCapture, cookies_file: Option<&str>) -> video::InfoResult {
+        if let Some(site) = video::locked_site(&cap.page_url) {
+            return Err(video::locked_message(site));
+        }
         let manifests: Vec<String> = cap.streams.iter().filter(|s| s.kind == "hls" || s.kind == "dash").map(|s| s.url.clone()).collect();
-        let headers = cap.headers();
-        let mut found = self.video_cache.get_or_fetch(&cap.page_url, || video::extract(&cap.page_url, &manifests, &headers, cookies_file)).await;
+        let (s, headers) = (self.settings(), cap.headers());
+        let access = video::Access { headers: &headers, cookies_file, proxy: s.proxy(), prefer_mp4: s.prefer_mp4 };
+        let look = || self.video_cache.get_or_fetch(&cap.page_url, &manifests, || video::extract(&cap.page_url, &manifests, access));
+        let mut found = look().await;
+        if found.as_ref().is_ok_and(|(_, source)| self.is_other_video(cap, source)) {
+            self.video_cache.forget(&cap.page_url);
+            found = look().await;
+        }
         // Read from the stream, yt-dlp only knows its file name ("master"):
         // the browser tab's title names the video.
         if let (Ok((info, source)), Some(title)) = (&mut found, cap.title.as_deref().map(str::trim).filter(|t| !t.is_empty())) {
@@ -684,28 +953,66 @@ impl Manager {
                 info.title = title.to_string();
             }
         }
+        // Players that decrypt what they play leave nothing to save.
+        if let Err(e) = &mut found {
+            if cap.protected && !video::is_transient(e) {
+                *e = video::LOCKED.into();
+            }
+        }
+        {
+            let mut unreadable = self.unreadable.lock().unwrap();
+            match &found {
+                Err(e) if !video::is_transient(e) && e != video::TOO_SLOW => {
+                    if unreadable.len() >= 200 {
+                        unreadable.clear();
+                    }
+                    unreadable.insert(cap.page_url.clone(), (Instant::now(), e.clone()));
+                }
+                _ => {
+                    unreadable.remove(&cap.page_url);
+                }
+            }
+        }
+        let mut event = video::for_browser(&cap.page_url, &found);
+        event["event"] = "video".into();
+        self.tell_browsers(event);
         found
     }
 
-    /// Looks a video up in the background as soon as its "Download this video"
-    /// button appears, so a click opens the quality list instantly.
-    pub fn prefetch_video(self: &Arc<Self>, cap: VideoCapture) {
-        if !self.settings().video_prefetch || self.video_cache.is_known(&cap.page_url) {
-            return;
+    /// Looks a video up in the background as soon as the page shows it, so
+    /// that by the time of a click everything about it is known. Returns what
+    /// is known right now; the rest follows as a `video` event.
+    pub fn prefetch_video(self: &Arc<Self>, cap: VideoCapture) -> Value {
+        let state = |s: &str| json!({ "pageUrl": cap.page_url, "state": s });
+        if let Some(site) = video::locked_site(&cap.page_url) {
+            return video::for_browser(&cap.page_url, &Err(video::locked_message(site)));
         }
-        // Two lookups at a time; the rest wait their turn rather than being
+        if let Some(found) = self.known_video(&cap) {
+            return video::for_browser(&cap.page_url, &Ok(found));
+        }
+        if self.video_cache.is_known(&cap.page_url) {
+            return state("looking");
+        }
+        if !cap.wanted && !self.settings().video_prefetch {
+            return state("off");
+        }
+        if !cap.wanted && video::had_enough(&cap.page_url) {
+            return state("busy");
+        }
+        // Four lookups at a time; the rest wait their turn rather than being
         // dropped (opening several video tabs at once used to leave most of
         // them to a slow lookup on click). A long backlog is cut off instead.
-        const MAX_WAITING: usize = 8;
-        if self.prefetch_slots.available_permits() == 0 && self.prefetch_waiting.load(Ordering::Relaxed) >= MAX_WAITING {
-            return;
+        const MAX_WAITING: usize = 12;
+        if !cap.wanted && self.prefetch_slots.available_permits() == 0 && self.prefetch_waiting.load(Ordering::Relaxed) >= MAX_WAITING {
+            return state("busy");
         }
+        let looking = state("looking");
         self.prefetch_waiting.fetch_add(1, Ordering::Relaxed);
         let me = self.clone();
         tauri::async_runtime::spawn(async move {
-            let permit = me.prefetch_slots.clone().acquire_owned().await;
+            // Somebody is waiting for this one: it goes ahead of the line.
+            let _permit = if cap.wanted { None } else { me.prefetch_slots.clone().acquire_owned().await.ok() };
             me.prefetch_waiting.fetch_sub(1, Ordering::Relaxed);
-            let Ok(_permit) = permit else { return };
             // A click may have looked it up while this waited.
             if me.video_cache.is_known(&cap.page_url) {
                 return;
@@ -716,51 +1023,73 @@ impl Manager {
                 let _ = std::fs::remove_file(c);
             }
         });
+        looking
     }
 
-    /// "Download this video" with a remembered quality: starts the download
-    /// without the dialog. Falls back to the dialog if the video can't be read,
-    /// so the user still sees why (and any directly downloadable files).
-    pub fn quick_video(self: &Arc<Self>, cap: VideoCapture, choice: String) {
-        let me = self.clone();
-        tauri::async_runtime::spawn(async move {
-            let cookies = me.cookies_file(&format!("dl-{:x}", rand_token()), &cap.cookies);
-            match me.video_info(&cap, cookies.as_deref()).await {
-                Ok((info, source)) => {
-                    let ext = if choice == "audio" { "mp3" } else { "mp4" };
-                    let file_name = swoop_engine::sanitize_file_name(&format!("{}.{ext}", info.title.chars().take(180).collect::<String>()));
-                    let (category, dir) = me.placement_for(&file_name);
-                    let added = me.add(
-                        NewDownload {
-                            url: source,
-                            page_url: Some(cap.page_url.clone()),
-                            file_name,
-                            dest_dir: dir.to_string_lossy().into_owned(),
-                            category,
-                            size: None,
-                            headers: cap.headers(),
-                            kind: Kind::Video,
-                            video_format: Some(choice),
-                            cookies_file: cookies,
-                            queue_id: None,
-                            description: info.title,
-                            resumable: true,
-                        },
-                        true,
-                    );
-                    if let Err(e) = added {
-                        log::warn!("quick video download failed to start: {e}");
-                    }
-                }
-                Err(_) => {
-                    if let Some(c) = cookies {
-                        let _ = std::fs::remove_file(c);
-                    }
-                    let token = me.put_pending(Pending::Video(cap));
-                    let _ = windows::open_dialog(&me.app, "video", &token);
-                }
-            }
-        });
+    /// "Download this video" in a given quality. The download is in the list
+    /// and its window on screen at once; finding the video, if that hasn't
+    /// happened in advance, is its first step (see `run_captured`).
+    pub fn quick_video(self: &Arc<Self>, cap: VideoCapture, choice: String) -> Result<i64> {
+        let known = self.known_video(&cap);
+        let picked = known.as_ref().and_then(|(info, _)| video::choice_for(info, &choice));
+        let page_title = cap.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("video");
+        let title = known.as_ref().map_or(page_title, |(info, _)| &info.title).to_string();
+        let ext = if choice == "audio" { "mp3" } else { picked.and_then(|c| c.ext.as_deref()).unwrap_or("mp4") };
+        let file_name = video::file_name_for(&title, ext);
+        let (category, dir) = self.placement_for(&file_name);
+        let new = NewDownload {
+            url: known.as_ref().map_or(&cap.page_url, |(_, source)| source).clone(),
+            page_url: Some(cap.page_url.clone()),
+            file_name,
+            dest_dir: dir.to_string_lossy().into_owned(),
+            category,
+            size: picked.and_then(|c| c.size),
+            headers: cap.headers(),
+            kind: Kind::Video,
+            video_format: Some(choice),
+            cookies_file: self.cookies_file(&format!("dl-{:x}", rand_token()), &cap.cookies),
+            queue_id: None,
+            description: title,
+            resumable: true,
+        };
+        let to_find = known.is_none();
+        self.add_captured(new, cap, to_find, true)
+    }
+
+    /// Adds a video download along with what the browser said about it.
+    pub fn add_captured(self: &Arc<Self>, new: NewDownload, cap: VideoCapture, to_find: bool, start: bool) -> Result<i64> {
+        let replaced = cap.replaces;
+        let id = self.add(new, false)?;
+        self.captures.lock().unwrap().insert(id, (VideoCapture { replaces: None, ..cap }, to_find));
+        if let Some(old) = replaced {
+            let _ = self.delete(old, true);
+        }
+        if start {
+            self.start(id, true)?;
+        }
+        Ok(id)
+    }
+
+    /// The capture behind a video download that couldn't be found or fetched,
+    /// for the window with every quality and file (after a restart only the
+    /// page is left of it).
+    pub fn capture_of(&self, rec: &DownloadRecord) -> VideoCapture {
+        self.captures.lock().unwrap().get(&rec.id).map(|(cap, _)| cap.clone()).unwrap_or_else(|| VideoCapture {
+            page_url: rec.page_url.clone().unwrap_or_else(|| rec.url.clone()),
+            title: Some(rec.description.clone()).filter(|d| !d.is_empty()),
+            user_agent: rec.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.clone()),
+            ..Default::default()
+        })
+    }
+
+    /// A dialog was answered or closed. An undecided download goes with it (see
+    /// prompt.rs).
+    pub fn dismiss(self: &Arc<Self>, token: &str) {
+        let p = self.pending.lock().unwrap().remove(token);
+        if let Some(Pending::Download(crate::capture::DownloadCapture { download_id: Some(id), .. })) = p {
+            self.withdraw(id);
+        }
+        let _ = std::fs::remove_file(self.data_dir.join("cookies").join(format!("{token}.txt")));
     }
 
     pub fn put_pending(&self, p: Pending) -> String {
@@ -775,7 +1104,7 @@ enum Finish {
     Paused { downloaded: u64, total: Option<u64> },
 }
 
-fn append(p: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn append(p: &Path, suffix: &str) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(suffix);
     PathBuf::from(s)
@@ -1080,6 +1409,7 @@ mod tests {
                 prefer_mp4: true,
                 connections: 4,
                 speed_limit_kbps: 0,
+                limiter: None,
                 proxy: None,
             };
             let path = video::download(job, CancellationToken::new(), |_| {}).await.unwrap().unwrap();

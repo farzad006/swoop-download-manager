@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CheckCircle2, ChevronDown, Copy, ExternalLink, FolderOpen, Puzzle } from "lucide-react";
-import { api, BrowserStatus } from "../api";
+import { api, BrowserStatus, thisWindow } from "../api";
 import { Button, Kbd, useToast } from "../components/ui";
 
 const DEV_MODE_SPOT: Record<string, string> = {
@@ -60,10 +59,10 @@ export function BrowserList({ selected, onCount }: { selected: string[]; onCount
   );
 }
 
-/** "Connect Swoop to your browsers" window (installer follow-up, Settings). */
+/** "Connect Swoop to your browsers" window (installer follow-up, Help menu, Options). */
 export default function Browsers({ selected }: { selected: string[] }) {
   const [count, setCount] = useState<[number, number]>([0, 0]);
-  const win = getCurrentWindow();
+  const win = thisWindow();
   const [done, picked] = count;
   return (
     <div className="h-full flex flex-col bg-bg">
